@@ -1,0 +1,56 @@
+//! 墨记（Moji）桌面端入口 —— 基于 GPUI Kit 的原生笔记应用骨架。
+//!
+//! 运行（Linux 桌面环境 / 有显示器与图形驱动）：
+//! ```bash
+//! cd desktop
+//! cargo run
+//! ```
+//! 编译检查（headless 环境）：
+//! ```bash
+//! cargo check
+//! ```
+
+mod app;
+mod model;
+
+use gpui_kit::*;
+
+// 快捷键 action：在 `main` 中用 KeyBinding 绑定，在 `app.rs` 的根元素上处理。
+gpui_kit::actions!(
+    moji,
+    [NewNote, FocusSearch, SaveNow, TogglePreview]
+);
+
+fn main() {
+    gpui_kit::application().run(move |cx| {
+        // 必须先初始化 GPUI Kit（主题、组件、资源）。
+        gpui_kit::init(cx);
+
+        cx.bind_keys([
+            KeyBinding::new("cmd-n", NewNote, None),
+            KeyBinding::new("ctrl-n", NewNote, None),
+            KeyBinding::new("cmd-f", FocusSearch, None),
+            KeyBinding::new("ctrl-f", FocusSearch, None),
+            KeyBinding::new("cmd-s", SaveNow, None),
+            KeyBinding::new("ctrl-s", SaveNow, None),
+            KeyBinding::new("cmd-e", TogglePreview, None),
+            KeyBinding::new("ctrl-e", TogglePreview, None),
+        ]);
+
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(size(px(1180.), px(780.)), cx)),
+            window_min_size: Some(gpui_kit::Size {
+                width: px(900.),
+                height: px(600.),
+            }),
+            ..Default::default()
+        };
+
+        gpui_kit::open_window(window_options, cx, |window, cx| {
+            window.activate_window();
+            window.set_window_title("墨记 — 桌面笔记");
+            cx.new(|cx| app::NotesApp::new(window, cx))
+        })
+        .expect("打开窗口失败");
+    });
+}

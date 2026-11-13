@@ -1,0 +1,15 @@
+node_modules/
+dist/
+dist-server/
+.env
+data/*.db
+data/*.db-*
+*.log
+.DS_Store
+
+# Rust desktop scaffold build cache (CARGO_HOME / target)
+.cache/
+
+# 与本项目无关的临时产物（不纳入版本控制）
+aenv-next.*
+reports/

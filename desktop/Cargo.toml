@@ -1,0 +1,15 @@
+[package]
+name = "notes-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "墨记 (Moji) desktop notes app — GPUI Kit starter"
+publish = false
+
+# 独立 workspace：本 crate 不属于 gpui-kit 仓库，路径依赖只借用它的源码。
+[workspace]
+
+[dependencies]
+gpui-kit = { path = "/home/andy/work/github/gpui-kit/crates/kit" }
+
+[profile.dev]
+debug = 0
