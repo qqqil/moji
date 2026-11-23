@@ -4,7 +4,11 @@
 //! 后续接入 Web 端 REST API 时，实现 [`NotesRepo`] 即可替换（见文件末尾注释），
 //! UI 层代码无需改动。
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    fs, io,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 /// 一条笔记。字段与 Web 端 `shared/types.ts` 的 `Note` 对应
 /// （`id / title / content / pinned / updated_at`）。
@@ -56,6 +60,27 @@ impl Note {
         let query = query.to_lowercase();
         self.title.to_lowercase().contains(&query) || self.content.to_lowercase().contains(&query)
     }
+}
+
+pub struct OpenedFile {
+    pub path: PathBuf,
+    pub note: Note,
+}
+
+pub fn open_markdown(path: PathBuf) -> io::Result<OpenedFile> {
+    let path = path.canonicalize()?;
+    let content = fs::read_to_string(&path)?;
+    let title = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("未命名笔记")
+        .to_string();
+
+    Ok(OpenedFile {
+        path,
+        note: Note::new(u64::MAX, title, content),
+    })
 }
 
 pub fn now_secs() -> u64 {
@@ -165,7 +190,8 @@ fn seed_notes() -> Vec<Note> {
 | `Ctrl/Cmd + E` | 切换预览 |
 
 > 编辑内容后会自动保存，右上角状态会在「保存中…」和「已保存」之间切换。
-"#.to_string(),
+"#
+        .to_string(),
     };
 
     let plan = Note {
@@ -185,7 +211,8 @@ fn seed_notes() -> Vec<Note> {
 ## 备注
 
 > 先把 MVP 跑通，再逐步替换数据层。
-"#.to_string(),
+"#
+        .to_string(),
     };
 
     let study = Note {
@@ -214,7 +241,8 @@ fn main() {
 1. 视图实现 `Render`，用 `div()` / `h_flex()` / `v_flex()` 组织布局。
 2. 状态用 `Entity<T>` 持有，跨组件通过 `cx.subscribe` / `Entity::update` 通信。
 3. 交互会触发 `cx.notify()`，框架只重绘需要更新的部分。
-"#.to_string(),
+"#
+        .to_string(),
     };
 
     vec![welcome, plan, study]

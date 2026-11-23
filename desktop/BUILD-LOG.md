@@ -71,7 +71,7 @@ README.md      122 行   运行方式、功能、Web↔桌面映射、真实 RES
 - 首轮 `--offline` 解析失败属于索引 yank 导致的解析问题，非代码问题；按任务说明去掉 `--offline` 一次后恢复正常。
 - `StatusBar` 需要从 `gpui_kit::component::status_bar` 显式导入（根 glob 未导出），其余组件均可从 `component::*` 获取。
 - `cargo build` 曾与 Lead 的共享 target 目录并行使用；均使用 `-j 8` 且 `nice -n 5`，未出现 OOM/锁冲突。
-- 所有数据只在内存中，进程退出即丢失（见 README「数据层与接入真实后端」）。
+- 当时所有数据只在内存中，进程退出即丢失；现已支持将命令行或文件管理器打开的 Markdown 文件写回原文件。
 ## 7. Lead 独立复核（2026-11-13）
 
 | 项目 | 命令 | 结果 |

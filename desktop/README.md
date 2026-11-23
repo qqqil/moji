@@ -2,7 +2,7 @@
 
 「墨记」桌面笔记应用的 Rust / GPUI 原生骨架，与仓库根目录的 React + Express 网页版共享同一套产品概念（搜索、置顶、Markdown 实时预览、自动保存、删除确认、深色模式）。
 
-当前版本是 **可编译、可运行的原生 MVP**：数据保存在进程内存中（`InMemoryRepo`），UI 全部使用 [GPUI Kit](https://gpui-kit.com) 原生组件，不依赖浏览器、不发起任何网络请求。
+当前版本是 **可编译、可运行的原生 MVP**：普通笔记保存在进程内存中（`InMemoryRepo`），通过文件管理器或命令行打开的 Markdown 文件会写回原文件。UI 全部使用 [GPUI Kit](https://gpui-kit.com) 原生组件，不依赖浏览器、不发起任何网络请求。
 
 - 入口：`src/main.rs`（窗口、快捷键 action）
 - 主视图：`src/app.rs`（侧栏 / 工具栏 / 编辑器 / 预览 / 状态栏）
@@ -19,6 +19,8 @@ cd desktop
 ./build.sh --run      # 编译后直接运行（需要真实桌面会话）
 ./check.sh            # 仅编译检查（headless 验收，无需显示器）
 ./run.sh              # 仅运行（需要真实桌面会话 X11/Wayland）
+./install.sh          # release 编译、用户级安装并设为 Markdown 默认程序
+./run.sh --release -- README.md  # 打开并编辑指定 Markdown 文件
 ```
 
 `build.sh` 会自动处理「离线失败 → 联网解析一次」的回退，并在结束时打印产物路径与大小。
@@ -57,11 +59,15 @@ nice -n 5 cargo run   --locked --offline        # 需要 Linux 桌面会话
 | 搜索 | 左上搜索框输入关键字，按标题 / 正文实时过滤（`Ctrl/Cmd + F` 聚焦） |
 | 选中高亮 | 点击列表项切换笔记，当前项高亮（Sidebar active 态） |
 | 新建 | 左下「新建笔记」按钮或 `Ctrl/Cmd + N`，自动聚焦标题输入框 |
-| 编辑 | 标题单行输入框 + 正文多行 `Textarea`，Markdown 语法 |
-| 实时预览 | 默认左右分屏；`Ctrl/Cmd + E` 或工具栏眼睛按钮切换显示 / 隐藏预览 |
+| 阅读模式 | 默认模式；标题为纯文本，正文直接渲染 Markdown，不显示编辑器 |
+| 预览模式 | 左侧标题 / 正文编辑，右侧实时预览；`Ctrl/Cmd + E` 或工具栏眼睛按钮切换，新建笔记自动进入该模式 |
+| 目录树 | 侧栏「打开目录」或 `Ctrl/Cmd + O` 输入路径，后台扫描 Markdown 文件；支持子目录展开、文件名过滤、当前文件高亮和关闭目录 |
+| Mermaid | 代码块在后台通过本机 Chrome/Chromium 渲染为 PNG 并缓存，支持中文、流程图和时序图等；可通过 `MOJI_CHROME` 指定浏览器路径 |
+| LaTeX 公式 | 行内 `$…$` 与独立 `$$…$$` 公式；MathJax 在后台生成原生 SVG，支持字号、主题色和行内基线 |
 | 置顶 | 工具栏星标按钮，置顶后进入「置顶」分组 |
 | 删除确认 | 工具栏删除按钮 → 原生 `AlertDialog` 确认，确认后删除并选中下一篇 |
-| 自动保存 | 编辑后状态先变「● 保存中…」，防抖 700ms 后写入仓库，变回「● 已保存」；`Ctrl/Cmd + S` 立即保存 |
+| 自动保存 | 编辑后状态先变「● 保存中…」，防抖 700ms 后写入仓库；外部 Markdown 文件由后台队列顺序写回原路径。`Ctrl/Cmd + S` 立即保存 |
+| 缩放优化 | 连续调整窗口大小时暂停编辑区与 Markdown 重排，停止 160ms 后恢复并还原焦点；预览复用持久 `TextViewState`，解析在后台执行 |
 | 深色模式 | 左上角月亮 / 太阳按钮，切换 GPUI Kit 主题 `Theme::change(ThemeMode::Dark/Light)` |
 | 状态栏 | 底部显示笔记总数 / 置顶数、当前视图模式、全部快捷键提示 |
 
@@ -69,10 +75,11 @@ nice -n 5 cargo run   --locked --offline        # 需要 Linux 桌面会话
 
 | 快捷键 | Action | 功能 |
 | --- | --- | --- |
+| `Ctrl/Cmd + O` | `OpenDirectory` | 显示目录路径输入并打开目录 |
 | `Ctrl/Cmd + N` | `NewNote` | 新建笔记 |
 | `Ctrl/Cmd + F` | `FocusSearch` | 聚焦搜索框 |
 | `Ctrl/Cmd + S` | `SaveNow` | 立即保存 |
-| `Ctrl/Cmd + E` | `TogglePreview` | 切换 Markdown 预览 |
+| `Ctrl/Cmd + E` | `TogglePreview` | 切换阅读 / 预览模式 |
 
 ## Web 功能 → 桌面端代码映射
 
@@ -130,13 +137,16 @@ pub trait NotesRepo {
 
 ## 已知限制 / 下一步
 
-1. **数据不持久化**：内存仓库，重启丢失；下一步接 REST（模板已给）或 `rusqlite` 本地 SQLite。
-2. **保存是本地模拟**：`persist` 只写内存仓库，没有真实网络请求；状态条模拟了「保存中 / 已保存」。
+1. **普通笔记不持久化**：内置笔记和新建笔记保存在内存仓库，重启丢失；下一步接 REST（模板已给）或 `rusqlite` 本地 SQLite。直接打开的外部 Markdown 文件会持久化保存。
+2. **外部文件保存**：仅支持 UTF-8 文本；写入失败时状态栏显示「保存失败」。
 3. **GUI 运行**：已在 X11 会话（`DISPLAY=:0`）真实启动，窗口标题「墨记 — 桌面笔记」、进程稳定存活；但本 VM 无 `/dev/dri`、Vulkan 无设备，帧捕获为黑屏，**渲染效果需在有显卡的桌面会话验证**。
 4. **REST 错误处理未接 UI**：真实接入后建议增加失败态（对应网页版 `saveState: 'error'`）与重试。
 5. **未实现网页版的导入 / 导出 / Agent API 弹窗**：桌面端只保留核心笔记闭环，后续可按同样组件模式补充。
 6. **单窗口单实例**：没有多窗口、托盘、全局快捷键；可在后续迭代补充。
-7. **Markdown 组件能力**：`TextView` 支持基础 Markdown、代码块、表格等；数学公式等高级插件未启用（需要额外 feature）。
+7. **Markdown 组件能力**：`TextView` 支持基础 Markdown、代码块、表格、LaTeX 公式和 Mermaid；其他高级插件未启用。
+8. **Mermaid 图像为静态 PNG**：支持离线显示与缓存，但图内链接、缩放和拖动交互不可用；渲染依赖本机 Chrome/Chromium。
+9. **LaTeX 使用 MathJax**：覆盖常见 LaTeX 语法，不提供完整 TeX Live 宏包和自定义 TeX 引擎能力。
+10. **目录树范围**：仅显示非隐藏目录中的 Markdown 文件，最多 5000 项；目录路径通过侧栏输入，不依赖系统文件选择器。
 
 ## 验证记录
 
