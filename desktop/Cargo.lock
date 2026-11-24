@@ -3826,7 +3826,11 @@ dependencies = [
 name = "notes-desktop"
 version = "0.1.0"
 dependencies = [
+ "data-url",
+ "dirs 6.0.0",
  "gpui-kit",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

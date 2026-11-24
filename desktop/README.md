@@ -61,7 +61,9 @@ nice -n 5 cargo run   --locked --offline        # 需要 Linux 桌面会话
 | 新建 | 左下「新建笔记」按钮或 `Ctrl/Cmd + N`，自动聚焦标题输入框 |
 | 阅读模式 | 默认模式；标题为纯文本，正文直接渲染 Markdown，不显示编辑器 |
 | 预览模式 | 左侧标题 / 正文编辑，右侧实时预览；`Ctrl/Cmd + E` 或工具栏眼睛按钮切换，新建笔记自动进入该模式 |
-| 目录树 | 侧栏「打开目录」或 `Ctrl/Cmd + O` 输入路径，后台扫描 Markdown 文件；支持子目录展开、文件名过滤、当前文件高亮和关闭目录 |
+| 目录树 | 「文件 → 打开目录…」或 `Ctrl/Cmd + O` 打开系统目录选择对话框，后台扫描 Markdown 文件；支持子目录展开、文件名过滤、当前文件高亮和关闭目录 |
+| 会话恢复 | 启动时恢复上次打开的外部 Markdown 文件和目录；侧栏「最近打开」按 LRU 顺序展示最多 10 个文件 / 目录，点击可重新打开 |
+| 剪贴板 | 编辑器支持文字 `Ctrl/Cmd+C/V`；剪贴板图片或图片文件可粘贴为 Markdown，并保存到文档旁 `assets`；选中完整图片 Markdown 后 `Ctrl/Cmd+C` 复制图片本身；支持本地相对图片预览 |
 | Mermaid | 代码块在后台通过本机 Chrome/Chromium 渲染为 PNG 并缓存，支持中文、流程图和时序图等；可通过 `MOJI_CHROME` 指定浏览器路径 |
 | LaTeX 公式 | 行内 `$…$` 与独立 `$$…$$` 公式；MathJax 在后台生成原生 SVG，支持字号、主题色和行内基线 |
 | 置顶 | 工具栏星标按钮，置顶后进入「置顶」分组 |
@@ -75,7 +77,7 @@ nice -n 5 cargo run   --locked --offline        # 需要 Linux 桌面会话
 
 | 快捷键 | Action | 功能 |
 | --- | --- | --- |
-| `Ctrl/Cmd + O` | `OpenDirectory` | 显示目录路径输入并打开目录 |
+| `Ctrl/Cmd + O` | `OpenDirectory` | 打开系统目录选择对话框 |
 | `Ctrl/Cmd + N` | `NewNote` | 新建笔记 |
 | `Ctrl/Cmd + F` | `FocusSearch` | 聚焦搜索框 |
 | `Ctrl/Cmd + S` | `SaveNow` | 立即保存 |
@@ -146,7 +148,7 @@ pub trait NotesRepo {
 7. **Markdown 组件能力**：`TextView` 支持基础 Markdown、代码块、表格、LaTeX 公式和 Mermaid；其他高级插件未启用。
 8. **Mermaid 图像为静态 PNG**：支持离线显示与缓存，但图内链接、缩放和拖动交互不可用；渲染依赖本机 Chrome/Chromium。
 9. **LaTeX 使用 MathJax**：覆盖常见 LaTeX 语法，不提供完整 TeX Live 宏包和自定义 TeX 引擎能力。
-10. **目录树范围**：仅显示非隐藏目录中的 Markdown 文件，最多 5000 项；目录路径通过侧栏输入，不依赖系统文件选择器。
+10. **目录树范围**：仅显示非隐藏目录中的 Markdown 文件，最多 5000 项；目录通过系统选择对话框打开。
 
 ## 验证记录
 

@@ -9,7 +9,11 @@ publish = false
 [workspace]
 
 [dependencies]
+data-url = "0.3.2"
+dirs = "6.0.0"
 gpui-kit = { path = "/home/andy/work/github/gpui-kit/crates/kit" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 
 [profile.dev]
 debug = 0

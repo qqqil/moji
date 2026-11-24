@@ -1,0 +1,143 @@
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
+
+const MAX_RECENT: usize = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RecentKind {
+    File,
+    Directory,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecentEntry {
+    pub path: PathBuf,
+    pub kind: RecentKind,
+    pub opened_at: u64,
+}
+
+impl RecentEntry {
+    pub fn name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+
+    pub fn matches(&self, query: &str) -> bool {
+        query.is_empty()
+            || self.name().to_lowercase().contains(query)
+            || self.path.to_string_lossy().to_lowercase().contains(query)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SessionState {
+    last_file: Option<PathBuf>,
+    last_directory: Option<PathBuf>,
+    recent: Vec<RecentEntry>,
+}
+
+pub struct SessionStore {
+    path: PathBuf,
+    state: SessionState,
+}
+
+impl SessionStore {
+    pub fn load() -> Self {
+        let path = session_path();
+        let state = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+                eprintln!("无法读取上次会话 {}：{error}", path.display());
+                SessionState::default()
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => SessionState::default(),
+            Err(error) => {
+                eprintln!("无法读取上次会话 {}：{error}", path.display());
+                SessionState::default()
+            }
+        };
+        let mut store = Self { path, state };
+        store.state.recent.truncate(MAX_RECENT);
+        store
+    }
+
+    pub fn last_file(&self) -> Option<&Path> {
+        self.state.last_file.as_deref()
+    }
+
+    pub fn last_directory(&self) -> Option<&Path> {
+        self.state.last_directory.as_deref()
+    }
+
+    pub fn recent(&self) -> &[RecentEntry] {
+        &self.state.recent
+    }
+
+    pub fn record_file(&mut self, path: PathBuf) {
+        self.state.last_file = Some(path.clone());
+        self.record(path, RecentKind::File);
+    }
+
+    pub fn record_directory(&mut self, path: PathBuf) {
+        self.state.last_directory = Some(path.clone());
+        self.record(path, RecentKind::Directory);
+    }
+
+    pub fn close_directory(&mut self) {
+        self.state.last_directory = None;
+        self.save();
+    }
+
+    fn record(&mut self, path: PathBuf, kind: RecentKind) {
+        self.state.recent.retain(|entry| entry.path != path);
+        self.state.recent.insert(
+            0,
+            RecentEntry {
+                path,
+                kind,
+                opened_at: now_millis(),
+            },
+        );
+        self.state.recent.truncate(MAX_RECENT);
+        self.save();
+    }
+
+    fn save(&self) {
+        let Some(parent) = self.path.parent() else {
+            return;
+        };
+        let result = (|| -> io::Result<()> {
+            fs::create_dir_all(parent)?;
+            let bytes = serde_json::to_vec_pretty(&self.state)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let temporary = self.path.with_extension("json.tmp");
+            fs::write(&temporary, bytes)?;
+            fs::rename(temporary, &self.path)
+        })();
+        if let Err(error) = result {
+            eprintln!("无法保存会话 {}：{error}", self.path.display());
+        }
+    }
+}
+
+fn session_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from(".config"))
+        .join("moji-notes")
+        .join("session.json")
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}

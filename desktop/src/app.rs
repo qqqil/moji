@@ -1,6 +1,6 @@
 //! 墨记桌面端主视图。
 //!
-//! 布局：左侧 Sidebar（搜索 + 置顶/全部笔记列表 + 新建按钮），
+//! 布局：顶部文件菜单，左侧 Sidebar（搜索 + 置顶/全部笔记列表 + 新建按钮），
 //! 右侧工具栏（标题 / 置顶 / 预览 / 删除 / 保存状态）+ 编辑器 / Markdown 预览 + 状态栏。
 
 use std::{fs, path::PathBuf, time::Duration};
@@ -8,7 +8,8 @@ use std::{fs, path::PathBuf, time::Duration};
 use gpui_kit::base::async_util::{Sender, unbounded};
 use gpui_kit::component::{
     button::*,
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{Copy as CopyAction, Input, InputEvent, InputState, Textarea, TextareaState},
+    menu::AppMenuBar,
     sidebar::{
         Sidebar, SidebarCollapsible, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenuItem,
     },
@@ -23,6 +24,7 @@ use crate::directory::{DirectoryNode, OpenDirectory};
 use crate::latex::LatexPlugin;
 use crate::mermaid::MermaidPlugin;
 use crate::model::{InMemoryRepo, Note, NotesRepo, OpenedFile, now_secs};
+use crate::session::{RecentEntry, RecentKind, SessionStore};
 use crate::{FocusSearch, NewNote, OpenDirectory as OpenDirectoryAction, SaveNow, TogglePreview};
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -67,8 +69,8 @@ pub struct NotesApp {
     directory: Option<OpenDirectory>,
     directory_loading: bool,
     directory_error: Option<String>,
-    directory_prompt: bool,
-    directory_input: Entity<InputState>,
+    session: SessionStore,
+    app_menu_bar: Entity<AppMenuBar>,
 
     search: Entity<InputState>,
     title: Entity<InputState>,
@@ -101,7 +103,27 @@ impl NotesApp {
         window: &mut Window,
         cx: &mut Context<Self>,
         opened_file: Option<OpenedFile>,
+        app_menu_bar: Entity<AppMenuBar>,
     ) -> Self {
+        let mut session = SessionStore::load();
+        let restore_directory = session.last_directory().map(PathBuf::from);
+        let mut opened_file = opened_file;
+        let explicit_file = opened_file.is_some();
+        let mut restore_error = None;
+        if opened_file.is_none() {
+            if let Some(path) = session.last_file().map(PathBuf::from) {
+                match crate::model::open_markdown(path) {
+                    Ok(file) => opened_file = Some(file),
+                    Err(error) => restore_error = Some(format!("恢复上次文件失败：{error}")),
+                }
+            }
+        }
+        if explicit_file {
+            if let Some(file) = &opened_file {
+                session.record_file(file.path.clone());
+            }
+        }
+
         let mut repo: Box<dyn NotesRepo> = Box::new(InMemoryRepo::seeded());
         let opened_id = opened_file.as_ref().map(|file| file.note.id);
         let external_file = opened_file.as_ref().map(|file| ExternalFile {
@@ -120,13 +142,13 @@ impl NotesApp {
         let first = opened_id
             .and_then(|id| notes.iter().find(|note| note.id == id).cloned())
             .or_else(|| notes.first().cloned());
+        if opened_id.is_some() {
+            if let Some(note) = &first {
+                window.set_window_title(&format!("{} — 墨记", note.display_title()));
+            }
+        }
 
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索笔记"));
-        let directory_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("输入目录路径，按 Enter 打开")
-                .default_value(std::env::var("HOME").unwrap_or_else(|_| "/".to_string()))
-        });
         let title = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("未命名笔记")
@@ -192,15 +214,6 @@ impl NotesApp {
                 },
             ),
             cx.subscribe_in(
-                &directory_input,
-                window,
-                |this, _state, ev: &InputEvent, window, cx| {
-                    if matches!(ev, InputEvent::PressEnter { .. }) {
-                        this.on_directory_submit(window, cx);
-                    }
-                },
-            ),
-            cx.subscribe_in(
                 &title,
                 window,
                 |this, state, ev: &InputEvent, _window, cx| {
@@ -228,16 +241,16 @@ impl NotesApp {
             search_for_focus.update(cx, |state, cx| state.focus(window, cx));
         });
 
-        Self {
+        let mut app = Self {
             repo,
             notes,
             selected_id: first.map(|n| n.id),
             external_file,
             directory: None,
             directory_loading: false,
-            directory_error: None,
-            directory_prompt: false,
-            directory_input,
+            directory_error: restore_error,
+            session,
+            app_menu_bar,
             search,
             title,
             editor,
@@ -260,12 +273,51 @@ impl NotesApp {
             _file_task: None,
             _save_task: None,
             _write_task,
+        };
+        if let Some(path) = restore_directory {
+            app.load_directory(path, window, cx, false);
         }
+        app
     }
 
     fn selected_note(&self) -> Option<&Note> {
         let id = self.selected_id?;
         self.notes.iter().find(|n| n.id == id)
+    }
+
+    fn current_file_path(&self) -> Option<PathBuf> {
+        let id = self.selected_id?;
+        self.external_file
+            .as_ref()
+            .filter(|file| file.note_id == id)
+            .map(|file| file.path.clone())
+    }
+
+    fn paste_images(&mut self, images: Vec<Image>, window: &mut Window, cx: &mut Context<Self>) {
+        let note_path = self.current_file_path();
+        let mut destinations = Vec::new();
+        for image in images {
+            match crate::clipboard::save_pasted_image(&image, note_path.as_deref()) {
+                Ok(destination) => destinations.push(destination),
+                Err(error) => {
+                    self.directory_error = Some(format!("保存粘贴图片失败：{error}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if destinations.is_empty() {
+            return;
+        }
+        let markdown = destinations
+            .into_iter()
+            .map(|destination| format!("![图片](<{destination}>)"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        self.editor
+            .update(cx, |state, cx| state.replace(markdown, window, cx));
+        self.directory_error = None;
+        cx.notify();
     }
 
     fn set_preview_text(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -321,6 +373,7 @@ impl NotesApp {
 
     fn apply_opened_file(&mut self, file: OpenedFile, window: &mut Window, cx: &mut Context<Self>) {
         window.set_window_title(&format!("{} — 墨记", file.note.display_title()));
+        self.session.record_file(file.path.clone());
         self.external_file = Some(ExternalFile {
             note_id: file.note.id,
             path: file.path.clone(),
@@ -347,6 +400,8 @@ impl NotesApp {
             .as_ref()
             .is_some_and(|file| file.path == path)
         {
+            self.session.record_file(path);
+            cx.notify();
             return;
         }
         self._save_task = None;
@@ -377,63 +432,44 @@ impl NotesApp {
         self.open_directory(window, cx);
     }
 
-    fn on_open_directory_click(
-        &mut self,
-        _: &ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_directory(window, cx);
-    }
-
     fn open_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.directory_prompt = true;
-        self.directory_loading = false;
         self.directory_error = None;
-        let input = self.directory_input.clone();
-        cx.spawn_in(window, async move |_, window| {
-            window
-                .background_executor()
-                .timer(Duration::from_millis(50))
-                .await;
-            let _ = window.update(|window, cx| {
-                input.update(cx, |state, cx| state.focus(window, cx));
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择要打开的目录".into()),
+        });
+        cx.spawn_in(window, async move |this, window| {
+            let path = match paths.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(error)) => {
+                    let _ = this.update_in(window, |this, _window, cx| {
+                        this.directory_error = Some(format!("打开目录失败：{error}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let Some(path) = path else {
+                return;
+            };
+            let _ = this.update_in(window, |this, window, cx| {
+                this.load_directory(path, window, cx, true);
             });
         })
         .detach();
         cx.notify();
     }
 
-    fn on_directory_submit_click(
+    fn load_directory(
         &mut self,
-        _: &ClickEvent,
+        path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
+        record: bool,
     ) {
-        self.on_directory_submit(window, cx);
-    }
-
-    fn on_directory_submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = self.directory_input.read(cx).value();
-        let input = input.trim();
-        if input.is_empty() {
-            self.directory_error = Some("请输入目录路径".to_string());
-            cx.notify();
-            return;
-        }
-        let path = if input == "~" {
-            std::env::var_os("HOME").map(PathBuf::from)
-        } else if let Some(rest) = input.strip_prefix("~/") {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest))
-        } else {
-            Some(PathBuf::from(input))
-        };
-        let Some(path) = path else {
-            self.directory_error = Some("无法展开目录路径".to_string());
-            cx.notify();
-            return;
-        };
-
         self.directory_loading = true;
         self.directory_error = None;
         self._directory_task = Some(cx.spawn_in(window, async move |this, window| {
@@ -445,8 +481,10 @@ impl NotesApp {
                 this.directory_loading = false;
                 match result {
                     Ok(directory) => {
+                        if record {
+                            this.session.record_directory(directory.root.path.clone());
+                        }
                         this.directory = Some(directory);
-                        this.directory_prompt = false;
                         this.directory_error = None;
                     }
                     Err(error) => {
@@ -456,6 +494,7 @@ impl NotesApp {
                 cx.notify();
             });
         }));
+        cx.notify();
     }
 
     fn on_close_directory_click(
@@ -465,8 +504,8 @@ impl NotesApp {
         cx: &mut Context<Self>,
     ) {
         self.directory = None;
-        self.directory_prompt = false;
         self.directory_error = None;
+        self.session.close_directory();
         cx.notify();
     }
 
@@ -762,6 +801,43 @@ impl NotesApp {
             .on_click(cx.listener(move |this, _ev, window, cx| this.select_note(id, window, cx)))
     }
 
+    fn recent_item(&self, entry: &RecentEntry, cx: &mut Context<Self>) -> SidebarMenuItem {
+        let path = entry.path.clone();
+        let kind = entry.kind;
+        let active = match kind {
+            RecentKind::File => self
+                .external_file
+                .as_ref()
+                .is_some_and(|file| file.path == path),
+            RecentKind::Directory => self
+                .directory
+                .as_ref()
+                .is_some_and(|directory| directory.root.path == path),
+        };
+        let type_label = match kind {
+            RecentKind::File => "文档",
+            RecentKind::Directory => "目录",
+        };
+
+        SidebarMenuItem::new(entry.name())
+            .icon(match kind {
+                RecentKind::File => IconName::FileText,
+                RecentKind::Directory => IconName::Folder,
+            })
+            .active(active)
+            .accessibility_label(format!("{}，{}", entry.path.display(), type_label))
+            .suffix(move |_window, cx| {
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(type_label)
+            })
+            .on_click(cx.listener(move |this, _ev, window, cx| match kind {
+                RecentKind::File => this.open_directory_file(path.clone(), window, cx),
+                RecentKind::Directory => this.load_directory(path.clone(), window, cx, true),
+            }))
+    }
+
     fn directory_item(
         &self,
         node: &DirectoryNode,
@@ -877,6 +953,16 @@ impl NotesApp {
                 SidebarGroup::new("目录").child(SidebarMenuItem::new(error.clone()).disable(true)),
             );
         }
+        let recent = self
+            .session
+            .recent()
+            .iter()
+            .filter(|entry| entry.matches(query))
+            .map(|entry| self.recent_item(entry, cx))
+            .collect::<Vec<_>>();
+        if !recent.is_empty() {
+            groups.insert(0, SidebarGroup::new("最近打开").children(recent));
+        }
 
         let note_count = self.notes.len();
         let pinned_count = self.notes.iter().filter(|n| n.pinned).count();
@@ -939,21 +1025,7 @@ impl NotesApp {
                                         .on_click(cx.listener(Self::on_theme_click)),
                                 ),
                         )
-                        .child(Input::new(&self.search).cleanable(true).w_full())
-                        .when(self.directory_prompt, |this| {
-                            this.child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(Input::new(&self.directory_input).w_full())
-                                    .child(
-                                        Button::new("directory-submit")
-                                            .label("打开")
-                                            .on_click(cx.listener(Self::on_directory_submit_click)),
-                                    ),
-                            )
-                        }),
+                        .child(Input::new(&self.search).cleanable(true).w_full()),
                 ),
             )
             .footer(
@@ -961,13 +1033,6 @@ impl NotesApp {
                     v_flex()
                         .gap_2()
                         .w_full()
-                        .child(
-                            Button::new("open-directory")
-                                .label("打开目录")
-                                .icon(IconName::FolderOpen)
-                                .w_full()
-                                .on_click(cx.listener(Self::on_open_directory_click)),
-                        )
                         .child(
                             Button::new("new-note")
                                 .primary()
@@ -1124,6 +1189,7 @@ impl NotesApp {
                 )
                 .into_any_element();
         }
+        let note_path = self.current_file_path();
         if !self.preview {
             return div()
                 .flex_1()
@@ -1134,6 +1200,12 @@ impl NotesApp {
                     TextView::new(&self.preview_state)
                         .selectable(true)
                         .scrollable(true)
+                        .image_source({
+                            let note_path = note_path.clone();
+                            move |uri| {
+                                crate::clipboard::resolve_image_source(uri, note_path.as_deref())
+                            }
+                        })
                         .plugin(self.latex_block.clone())
                         .plugin(self.latex_inline.clone())
                         .plugin(self.mermaid.clone())
@@ -1143,18 +1215,43 @@ impl NotesApp {
                 .into_any_element();
         }
 
+        let weak = cx.entity().downgrade();
+        let editor = self.editor.clone();
+        let copy_note_path = note_path.clone();
         h_flex()
             .flex_1()
             .min_h_0()
             .w_full()
             .child(
-                div().flex_1().min_w_0().h_full().child(
-                    Textarea::new(&self.editor)
-                        .bordered(false)
-                        .appearance(false)
-                        .h_full()
-                        .w_full(),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .capture_action(move |_: &CopyAction, _window, cx| {
+                        let selected = editor.read(cx).selected_value();
+                        if let Some(image) = crate::clipboard::markdown_image(
+                            selected.as_ref(),
+                            copy_note_path.as_deref(),
+                        ) {
+                            cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(
+                        Textarea::new(&self.editor)
+                            .bordered(false)
+                            .appearance(false)
+                            .h_full()
+                            .w_full()
+                            .on_paste(move |item, window, cx| {
+                                let images = crate::clipboard::images(item);
+                                if images.is_empty() {
+                                    return false;
+                                }
+                                weak.update(cx, |this, cx| this.paste_images(images, window, cx))
+                                    .is_ok()
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -1168,6 +1265,9 @@ impl NotesApp {
                     TextView::new(&self.preview_state)
                         .selectable(true)
                         .scrollable(true)
+                        .image_source(move |uri| {
+                            crate::clipboard::resolve_image_source(uri, note_path.as_deref())
+                        })
                         .plugin(self.latex_block.clone())
                         .plugin(self.latex_inline.clone())
                         .plugin(self.mermaid.clone())
@@ -1208,7 +1308,7 @@ impl Render for NotesApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search.read(cx).value().to_lowercase();
 
-        h_flex()
+        v_flex()
             .id("notes-app")
             .size_full()
             .track_focus(&self.focus_handle)
@@ -1219,15 +1319,33 @@ impl Render for NotesApp {
             .on_action(cx.listener(Self::on_toggle_preview))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.render_sidebar(&query, cx))
+            .when(!cfg!(target_os = "macos"), |this| {
+                this.child(
+                    h_flex()
+                        .h(px(34.))
+                        .flex_shrink_0()
+                        .px_2()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().title_bar)
+                        .child(self.app_menu_bar.clone()),
+                )
+            })
             .child(
-                v_flex()
+                h_flex()
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(self.render_toolbar(cx))
-                    .child(self.render_content(cx))
-                    .child(self.render_status_bar(cx)),
+                    .min_h_0()
+                    .w_full()
+                    .child(self.render_sidebar(&query, cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.render_toolbar(cx))
+                            .child(self.render_content(cx))
+                            .child(self.render_status_bar(cx)),
+                    ),
             )
     }
 }
