@@ -3,8 +3,9 @@
 //! 布局：顶部文件菜单，左侧 Sidebar（搜索 + 置顶/全部笔记列表 + 新建按钮），
 //! 右侧工具栏（标题 / 置顶 / 预览 / 删除 / 保存状态）+ 编辑器 / Markdown 预览 + 状态栏。
 
-use std::{fs, path::PathBuf, time::Duration};
+use std::{fs, net::TcpListener, path::PathBuf, sync::Arc, time::Duration};
 
+use gpui_kit::assets::IconName as AssetIconName;
 use gpui_kit::base::async_util::{Sender, unbounded};
 use gpui_kit::component::{
     button::*,
@@ -29,6 +30,51 @@ use crate::{FocusSearch, NewNote, OpenDirectory as OpenDirectoryAction, SaveNow,
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(160);
+
+fn directory_icon(node: &DirectoryNode, depth: usize) -> AssetIconName {
+    if !node.is_dir {
+        return file_icon(node);
+    }
+    if depth == 0 {
+        return AssetIconName::FolderOpen;
+    }
+
+    match node.name.to_ascii_lowercase().as_str() {
+        "src" | "source" | "code" | "node_modules" => AssetIconName::FolderCode,
+        "docs" | "doc" | "documentation" => AssetIconName::FolderBookmark,
+        "config" | "settings" => AssetIconName::FolderCog,
+        "assets" | "images" | "image" | "img" | "pictures" | "photos" => AssetIconName::Images,
+        _ => AssetIconName::Folder,
+    }
+}
+
+fn file_icon(node: &DirectoryNode) -> AssetIconName {
+    let extension = node
+        .path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    match extension.as_str() {
+        "md" | "markdown" | "mdown" | "mkd" | "txt" | "text" | "log" | "pdf" | "doc" | "docx"
+        | "rtf" | "odt" => AssetIconName::FileText,
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico" | "avif" => {
+            AssetIconName::FileImage
+        }
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "json" | "toml" | "yaml" | "yml"
+        | "xml" | "html" | "css" | "scss" | "py" | "java" | "c" | "h" | "cpp" | "hpp" | "cs"
+        | "go" | "rb" | "php" | "swift" | "kt" | "kts" | "sh" | "bash" | "zsh" | "sql" | "vue"
+        | "svelte" | "ipynb" => AssetIconName::FileCode,
+        "csv" | "xls" | "xlsx" | "ods" | "numbers" => AssetIconName::FileSpreadsheet,
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" => AssetIconName::FileArchive,
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" => AssetIconName::FileMusic,
+        "mp4" | "mov" | "mkv" | "avi" | "webm" => AssetIconName::FileVideoCamera,
+        "db" | "sqlite" | "sqlite3" => AssetIconName::Database,
+        "ttf" | "otf" | "woff" | "woff2" => AssetIconName::FileType,
+        _ => AssetIconName::File,
+    }
+}
 
 /// 自动保存状态，展示在工具栏与状态栏。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +142,7 @@ pub struct NotesApp {
     _file_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
     _write_task: Task<()>,
+    _instance_task: Option<Task<()>>,
 }
 
 impl NotesApp {
@@ -104,6 +151,7 @@ impl NotesApp {
         cx: &mut Context<Self>,
         opened_file: Option<OpenedFile>,
         app_menu_bar: Entity<AppMenuBar>,
+        instance_listener: Option<TcpListener>,
     ) -> Self {
         let mut session = SessionStore::load();
         let restore_directory = session.last_directory().map(PathBuf::from);
@@ -273,11 +321,53 @@ impl NotesApp {
             _file_task: None,
             _save_task: None,
             _write_task,
+            _instance_task: None,
         };
         if let Some(path) = restore_directory {
             app.load_directory(path, window, cx, false);
         }
+        if let Some(listener) = instance_listener {
+            app.listen_for_instance_requests(listener, window, cx);
+        }
         app
+    }
+
+    fn listen_for_instance_requests(
+        &mut self,
+        listener: TcpListener,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let listener = Arc::new(listener);
+        self._instance_task = Some(cx.spawn_in(window, async move |this, window| {
+            loop {
+                let request = {
+                    let listener = listener.clone();
+                    window
+                        .background_executor()
+                        .spawn(async move { crate::instance::receive(&listener) })
+                        .await
+                };
+                match request {
+                    Ok(request) => {
+                        if this
+                            .update_in(window, |this, window, cx| {
+                                window.activate_window();
+                                if let Some(path) = request.path {
+                                    this.open_directory_file(path, window, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(error) => eprintln!("无法读取已有窗口请求：{error}"),
+                }
+            }
+        }));
     }
 
     fn selected_note(&self) -> Option<&Note> {
@@ -395,22 +485,24 @@ impl NotesApp {
     }
 
     fn open_directory_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .external_file
-            .as_ref()
-            .is_some_and(|file| file.path == path)
-        {
-            self.session.record_file(path);
-            cx.notify();
-            return;
-        }
+        let is_current_file = self.current_file_path().as_deref() == Some(path.as_path());
+        let reload_saved_file = is_current_file && self.save_status == SaveStatus::Saved;
+        let pending_content = (is_current_file && !reload_saved_file)
+            .then(|| self.editor.read(cx).value().to_string());
         self._save_task = None;
-        self.persist(cx);
+        if !reload_saved_file {
+            self.persist(cx);
+        }
         let display_path = path.clone();
         self._file_task = Some(cx.spawn_in(window, async move |this, window| {
             let result = window
                 .background_executor()
-                .spawn(async move { crate::model::open_markdown(path) })
+                .spawn(async move {
+                    if let Some(content) = pending_content {
+                        fs::write(&path, content)?;
+                    }
+                    crate::model::open_markdown(path)
+                })
                 .await;
             let _ = this.update_in(window, |this, window, cx| match result {
                 Ok(file) => this.apply_opened_file(file, window, cx),
@@ -497,16 +589,85 @@ impl NotesApp {
         cx.notify();
     }
 
-    fn on_close_directory_click(
-        &mut self,
-        _: &ClickEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn close_directory(&mut self, cx: &mut Context<Self>) {
+        self._directory_task = None;
         self.directory = None;
+        self.directory_loading = false;
         self.directory_error = None;
         self.session.close_directory();
         cx.notify();
+    }
+
+    fn close_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.external_file.is_none() {
+            return;
+        }
+        self._save_task = None;
+        self.persist(cx);
+        self._file_task = None;
+        let file = self.external_file.take().expect("external file must exist");
+        self.repo.delete(file.note_id);
+        self.notes = self.repo.list();
+        self.notes.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then(b.updated_at.cmp(&a.updated_at))
+        });
+
+        match self.notes.first().cloned() {
+            Some(next) => {
+                window.set_window_title(&format!("{} — 墨记", next.display_title()));
+                self.selected_id = Some(next.id);
+                self.title
+                    .update(cx, |state, cx| state.set_value(next.title, window, cx));
+                self.editor.update(cx, |state, cx| {
+                    state.set_value(next.content.clone(), window, cx)
+                });
+                self.set_preview_text(&next.content, cx);
+            }
+            None => {
+                window.set_window_title("墨记 — 桌面笔记");
+                self.selected_id = None;
+                self.title
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.editor
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.set_preview_text("", cx);
+            }
+        }
+        self.session.close_file();
+        self.directory_error = None;
+        self.save_status = SaveStatus::Saved;
+        cx.notify();
+    }
+
+    fn on_close_file_click(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_file(window, cx);
+    }
+
+    fn close_recent(
+        &mut self,
+        path: PathBuf,
+        kind: RecentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = match kind {
+            RecentKind::File => self
+                .external_file
+                .as_ref()
+                .is_some_and(|file| file.path == path && self.selected_id == Some(file.note_id)),
+            RecentKind::Directory => self
+                .directory
+                .as_ref()
+                .is_some_and(|directory| directory.root.path == path),
+        };
+        self.session.remove_recent(&path, kind);
+        match (kind, active) {
+            (RecentKind::File, true) => self.close_file(window, cx),
+            (RecentKind::Directory, true) => self.close_directory(cx),
+            _ => cx.notify(),
+        }
     }
 
     fn create_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -808,7 +969,7 @@ impl NotesApp {
             RecentKind::File => self
                 .external_file
                 .as_ref()
-                .is_some_and(|file| file.path == path),
+                .is_some_and(|file| file.path == path && self.selected_id == Some(file.note_id)),
             RecentKind::Directory => self
                 .directory
                 .as_ref()
@@ -818,8 +979,11 @@ impl NotesApp {
             RecentKind::File => "文档",
             RecentKind::Directory => "目录",
         };
+        let name = entry.name();
+        let close_path = path.clone();
+        let weak = cx.entity().downgrade();
 
-        SidebarMenuItem::new(entry.name())
+        SidebarMenuItem::new(name.clone())
             .icon(match kind {
                 RecentKind::File => IconName::FileText,
                 RecentKind::Directory => IconName::Folder,
@@ -827,10 +991,32 @@ impl NotesApp {
             .active(active)
             .accessibility_label(format!("{}，{}", entry.path.display(), type_label))
             .suffix(move |_window, cx| {
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(type_label)
+                let weak = weak.clone();
+                let close_path = close_path.clone();
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(type_label),
+                    )
+                    .child(
+                        Button::new(format!("close-recent:{}", close_path.display()))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip("关闭并从最近打开中移除")
+                            .accessibility_label(format!("从最近打开中移除 {name}"))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.close_recent(close_path.clone(), kind, window, cx)
+                                });
+                            }),
+                    )
             })
             .on_click(cx.listener(move |this, _ev, window, cx| match kind {
                 RecentKind::File => this.open_directory_file(path.clone(), window, cx),
@@ -854,15 +1040,28 @@ impl NotesApp {
             .filter_map(|child| self.directory_item(child, depth + 1, query, cx))
             .collect::<Vec<_>>();
         if node.is_dir {
+            let weak = cx.entity().downgrade();
+            let name = node.name.clone();
             Some(
-                SidebarMenuItem::new(node.name.clone())
-                    .icon(if depth == 0 {
-                        IconName::FolderOpen
-                    } else {
-                        IconName::Folder
-                    })
+                SidebarMenuItem::new(name.clone())
+                    .icon(directory_icon(node, depth))
                     .default_open(depth == 0)
                     .click_to_open(true)
+                    .when(depth == 0, |this| {
+                        this.suffix(move |_window, _cx| {
+                            let weak = weak.clone();
+                            Button::new("close-directory")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip("关闭目录")
+                                .accessibility_label(format!("关闭目录 {name}"))
+                                .on_click(move |_, _window, cx| {
+                                    cx.stop_propagation();
+                                    let _ = weak.update(cx, |this, cx| this.close_directory(cx));
+                                })
+                        })
+                    })
                     .children(children),
             )
         } else {
@@ -870,11 +1069,29 @@ impl NotesApp {
             let selected = self
                 .external_file
                 .as_ref()
-                .is_some_and(|file| file.path == path);
+                .is_some_and(|file| file.path == path && self.selected_id == Some(file.note_id));
+            let weak = cx.entity().downgrade();
+            let name = node.name.clone();
             Some(
-                SidebarMenuItem::new(node.name.clone())
-                    .icon(IconName::FileText)
+                SidebarMenuItem::new(name.clone())
+                    .icon(directory_icon(node, depth))
                     .active(selected)
+                    .disable(!node.is_markdown())
+                    .when(selected, |this| {
+                        this.suffix(move |_window, _cx| {
+                            let weak = weak.clone();
+                            Button::new("close-directory-file")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip("关闭文件（不删除原文件）")
+                                .accessibility_label(format!("关闭文件 {name}"))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    let _ = weak.update(cx, |this, cx| this.close_file(window, cx));
+                                })
+                        })
+                    })
                     .on_click(cx.listener(move |this, _ev, window, cx| {
                         this.open_directory_file(path.clone(), window, cx)
                     })),
@@ -933,11 +1150,6 @@ impl NotesApp {
             if directory.truncated {
                 items.push(SidebarMenuItem::new("目录内容较多，仅显示前 5000 项").disable(true));
             }
-            items.push(
-                SidebarMenuItem::new("关闭目录")
-                    .icon(IconName::Close)
-                    .on_click(cx.listener(Self::on_close_directory_click)),
-            );
             groups = vec![SidebarGroup::new("目录").children(items)];
         }
         if self.directory_loading {
@@ -1136,6 +1348,22 @@ impl NotesApp {
                     .selected(self.preview)
                     .disabled(!has_note)
                     .on_click(cx.listener(Self::on_preview_click)),
+            )
+            .when(
+                self.external_file
+                    .as_ref()
+                    .is_some_and(|file| self.selected_id == Some(file.note_id)),
+                |this| {
+                    this.child(
+                        Button::new("close-file")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Close)
+                            .tooltip("关闭文件（不删除原文件）")
+                            .accessibility_label("关闭当前文件")
+                            .on_click(cx.listener(Self::on_close_file_click)),
+                    )
+                },
             )
             .child(
                 Button::new("delete-note")

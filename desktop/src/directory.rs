@@ -38,6 +38,18 @@ impl DirectoryNode {
             || self.name.to_lowercase().contains(query)
             || self.children.iter().any(|child| child.matches(query))
     }
+
+    pub fn is_markdown(&self) -> bool {
+        self.path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                matches!(
+                    extension.to_ascii_lowercase().as_str(),
+                    "md" | "markdown" | "mdown" | "mkd"
+                )
+            })
+    }
 }
 
 fn read_node(path: &PathBuf, remaining: &mut usize) -> io::Result<DirectoryNode> {
@@ -55,7 +67,7 @@ fn read_node(path: &PathBuf, remaining: &mut usize) -> io::Result<DirectoryNode>
                     let hidden = name.starts_with('.');
                     if file_type.is_dir() && !file_type.is_symlink() && !hidden {
                         Some((0, name, entry.path(), true))
-                    } else if file_type.is_file() && is_markdown(&entry.path()) {
+                    } else if file_type.is_file() {
                         Some((1, name, entry.path(), false))
                     } else {
                         None
@@ -93,15 +105,4 @@ fn read_node(path: &PathBuf, remaining: &mut usize) -> io::Result<DirectoryNode>
         is_dir: true,
         children,
     })
-}
-
-fn is_markdown(path: &PathBuf) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "md" | "markdown" | "mdown" | "mkd"
-            )
-        })
 }

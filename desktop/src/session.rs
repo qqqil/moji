@@ -91,8 +91,32 @@ impl SessionStore {
         self.record(path, RecentKind::Directory);
     }
 
+    pub fn close_file(&mut self) {
+        self.state.last_file = None;
+        self.save();
+    }
+
     pub fn close_directory(&mut self) {
         self.state.last_directory = None;
+        self.save();
+    }
+
+    pub fn remove_recent(&mut self, path: &Path, kind: RecentKind) {
+        self.state
+            .recent
+            .retain(|entry| entry.path != path || entry.kind != kind);
+        match kind {
+            RecentKind::File => {
+                if self.state.last_file.as_deref() == Some(path) {
+                    self.state.last_file = None;
+                }
+            }
+            RecentKind::Directory => {
+                if self.state.last_directory.as_deref() == Some(path) {
+                    self.state.last_directory = None;
+                }
+            }
+        }
         self.save();
     }
 
