@@ -2,18 +2,21 @@
 name = "notes-desktop"
 version = "0.1.0"
 edition = "2024"
-description = "墨记 (Moji) desktop notes app — GPUI Kit starter"
+description = "墨记 (Moji) desktop notes app — CPUI"
 publish = false
 
-# 独立 workspace：本 crate 不属于 gpui-kit 仓库，路径依赖只借用它的源码。
 [workspace]
 
 [dependencies]
+cpui = { path = "/home/andy/work/github/cpui/crates/cpui", features = ["jpeg", "webp"] }
 data-url = "0.3.2"
 dirs = "6.0.0"
-gpui-kit = { path = "/home/andy/work/github/gpui-kit/crates/kit" }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico", "tiff", "pnm"] }
+pulldown-cmark = { version = "0.13.6", default-features = false }
+resvg = { version = "0.50.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "dump-load", "regex-onig"] }
 
 [profile.dev]
 debug = 0

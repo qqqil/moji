@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PREFIX="${PREFIX:-$HOME/.local}"
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.cache/gpui-target}"
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.cache/cpui-target}"
 
 "$SCRIPT_DIR/build.sh" --release
 

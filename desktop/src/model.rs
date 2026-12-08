@@ -170,7 +170,7 @@ fn seed_notes() -> Vec<Note> {
         updated_at: now - 120,
         content: r#"# 欢迎使用墨记 📝
 
-**墨记** 是一款用 [GPUI Kit](https://gpui-kit.com) 构建的原生桌面笔记应用。
+**墨记** 是一款用 [CPUI](https://cpui.io) 构建的原生桌面笔记应用。
 这里是桌面版骨架，数据暂时保存在内存中。
 
 ## 你可以试试
@@ -203,7 +203,7 @@ fn seed_notes() -> Vec<Note> {
 
 ## 待办
 
-- [x] 搭好桌面端 GPUI 骨架
+- [x] 搭好桌面端 CPUI 骨架
 - [ ] 接入 REST API（`/api/notes`）
 - [ ] 支持 SQLite 本地持久化
 - [ ] 添加笔记标签与全文搜索
@@ -217,30 +217,37 @@ fn seed_notes() -> Vec<Note> {
 
     let study = Note {
         id: 3,
-        title: "GPUI 学习笔记".to_string(),
+        title: "CPUI 学习笔记".to_string(),
         pinned: false,
         updated_at: now - 2 * 86_400,
-        content: r#"# GPUI 学习笔记
+        content: r#"# CPUI 学习笔记
 
-GPUI 是 Zed 编辑器背后的 Rust 原生 UI 框架，采用声明式组件与实体（Entity）状态模型。
+CPUI 是完全使用 CPU 渲染的 Rust 原生 UI 框架，采用即时模式状态模型。
 
 ```rust
-fn main() {
-    gpui_kit::application().run(move |cx| {
-        gpui_kit::init(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| {
-            cx.new(|_| AppRoot)
-        })
-        .expect("failed to open window");
-    });
+use cpui::{App, Options, Ui};
+
+#[derive(Default)]
+struct Notes {
+    text: String,
+}
+
+impl App for Notes {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        ui.text_input(&mut self.text).multiline(12);
+    }
+}
+
+fn main() -> Result<(), cpui::Error> {
+    cpui::run(Options::new("墨记"), Notes::default())
 }
 ```
 
 要点：
 
-1. 视图实现 `Render`，用 `div()` / `h_flex()` / `v_flex()` 组织布局。
-2. 状态用 `Entity<T>` 持有，跨组件通过 `cx.subscribe` / `Entity::update` 通信。
-3. 交互会触发 `cx.notify()`，框架只重绘需要更新的部分。
+1. 应用实现 `App`，用 `row()` / `column()` 组织布局。
+2. 输入组件直接编辑应用状态，后台任务通过通道与 `Waker` 通知界面。
+3. 框架只重绘变化的区域，空闲窗口不持续绘制。
 "#
         .to_string(),
     };
@@ -269,9 +276,9 @@ fn main() {
 //   - 列表/单条响应都有信封（notes/total、note），不是裸数组
 //
 // 接入步骤：
-//   1. Cargo.toml 增加 reqwest（blocking + json）与 serde；或改用 gpui 的异步 HTTP
-//      客户端，在 cx.background_spawn 里发送，避免阻塞 UI 线程。
-//   2. 按真实契约实现 NotesRepo（id: String 版本），然后在 NotesApp::new 里把
+//   1. Cargo.toml 增加 reqwest（blocking + json）与 serde，在后台线程发送请求，
+//      再通过通道和 Waker 通知 UI，避免阻塞界面。
+//   2. 按真实契约实现 NotesRepo（id: String 版本），然后在 WindowState::new 里把
 //      `Box::new(InMemoryRepo::seeded())` 换成 `Box::new(RestRepo::new(base_url, token))`。
 //   3. Token 从 config.json（Unix 下 0600）读取，不要硬编码或提交进仓库。
 //

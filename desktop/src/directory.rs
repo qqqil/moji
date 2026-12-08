@@ -39,7 +39,7 @@ impl DirectoryNode {
             || self.children.iter().any(|child| child.matches(query))
     }
 
-    pub fn is_markdown(&self) -> bool {
+    pub fn is_markdown_file(&self) -> bool {
         self.path
             .extension()
             .and_then(|extension| extension.to_str())

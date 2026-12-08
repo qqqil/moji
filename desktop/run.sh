@@ -13,7 +13,7 @@ cd "$(dirname "$0")"
 ROOT="$(cd .. && pwd)"
 
 export CARGO_HOME="${CARGO_HOME:-$ROOT/.cache/cargo-home}"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.cache/gpui-target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.cache/cpui-target}"
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 
 # 共享缓存存在才离线；否则去掉 --offline 联网解析一次（USTC 镜像）。

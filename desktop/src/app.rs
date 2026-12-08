@@ -1,82 +1,29 @@
-//! 墨记桌面端主视图。
-//!
-//! 布局：顶部文件菜单，左侧 Sidebar（搜索 + 置顶/全部笔记列表 + 新建按钮），
-//! 右侧工具栏（标题 / 置顶 / 预览 / 删除 / 保存状态）+ 编辑器 / Markdown 预览 + 状态栏。
-
-use std::{fs, net::TcpListener, path::PathBuf, sync::Arc, time::Duration};
-
-use gpui_kit::assets::IconName as AssetIconName;
-use gpui_kit::base::async_util::{Sender, unbounded};
-use gpui_kit::component::{
-    button::*,
-    input::{Copy as CopyAction, Input, InputEvent, InputState, Textarea, TextareaState},
-    menu::AppMenuBar,
-    sidebar::{
-        Sidebar, SidebarCollapsible, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenuItem,
-    },
-    status_bar::StatusBar,
-    text::{TextView, TextViewState},
-    *,
+use std::{
+    collections::HashMap,
+    fs, io,
+    net::TcpListener,
+    path::{Path, PathBuf},
+    sync::mpsc::{Receiver, Sender, channel},
+    time::{Duration, Instant},
 };
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
 
-use crate::directory::{DirectoryNode, OpenDirectory};
-use crate::latex::LatexPlugin;
-use crate::mermaid::MermaidPlugin;
-use crate::model::{InMemoryRepo, Note, NotesRepo, OpenedFile, now_secs};
-use crate::session::{RecentEntry, RecentKind, SessionStore};
-use crate::{FocusSearch, NewNote, OpenDirectory as OpenDirectoryAction, SaveNow, TogglePreview};
+use cpui::{
+    App, AppControl, Appearance, FileDialog, FileDialogOutcome, IconName, Key, Options, Response,
+    Tone, TreeUi, Ui, Waker, Window,
+};
+
+use crate::{
+    Command,
+    directory::{DirectoryNode, OpenDirectory},
+    instance::InstanceRequest,
+    markdown::{Preview, PreviewEvent},
+    model::{InMemoryRepo, Note, NotesRepo, OpenedFile, now_secs},
+    session::{RecentKind, SessionStore},
+};
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
-const RESIZE_DEBOUNCE: Duration = Duration::from_millis(160);
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(700);
 
-fn directory_icon(node: &DirectoryNode, depth: usize) -> AssetIconName {
-    if !node.is_dir {
-        return file_icon(node);
-    }
-    if depth == 0 {
-        return AssetIconName::FolderOpen;
-    }
-
-    match node.name.to_ascii_lowercase().as_str() {
-        "src" | "source" | "code" | "node_modules" => AssetIconName::FolderCode,
-        "docs" | "doc" | "documentation" => AssetIconName::FolderBookmark,
-        "config" | "settings" => AssetIconName::FolderCog,
-        "assets" | "images" | "image" | "img" | "pictures" | "photos" => AssetIconName::Images,
-        _ => AssetIconName::Folder,
-    }
-}
-
-fn file_icon(node: &DirectoryNode) -> AssetIconName {
-    let extension = node
-        .path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-
-    match extension.as_str() {
-        "md" | "markdown" | "mdown" | "mkd" | "txt" | "text" | "log" | "pdf" | "doc" | "docx"
-        | "rtf" | "odt" => AssetIconName::FileText,
-        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico" | "avif" => {
-            AssetIconName::FileImage
-        }
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "json" | "toml" | "yaml" | "yml"
-        | "xml" | "html" | "css" | "scss" | "py" | "java" | "c" | "h" | "cpp" | "hpp" | "cs"
-        | "go" | "rb" | "php" | "swift" | "kt" | "kts" | "sh" | "bash" | "zsh" | "sql" | "vue"
-        | "svelte" | "ipynb" => AssetIconName::FileCode,
-        "csv" | "xls" | "xlsx" | "ods" | "numbers" => AssetIconName::FileSpreadsheet,
-        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" => AssetIconName::FileArchive,
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" => AssetIconName::FileMusic,
-        "mp4" | "mov" | "mkv" | "avi" | "webm" => AssetIconName::FileVideoCamera,
-        "db" | "sqlite" | "sqlite3" => AssetIconName::Database,
-        "ttf" | "otf" | "woff" | "woff2" => AssetIconName::FileType,
-        _ => AssetIconName::File,
-    }
-}
-
-/// 自动保存状态，展示在工具栏与状态栏。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SaveStatus {
     Saved,
@@ -100,76 +47,401 @@ struct ExternalFile {
 }
 
 struct SaveRequest {
+    window: Window,
     generation: u64,
     path: PathBuf,
     content: String,
+    completion: Option<Sender<Result<(), String>>>,
 }
 
-pub struct NotesApp {
-    /// 数据层。默认内存仓库；后续可换成 REST 后端（见 model.rs 末尾）。
+enum AppEvent {
+    SaveFinished {
+        window: Window,
+        generation: u64,
+        result: Result<(), String>,
+    },
+    Directory {
+        window: Window,
+        generation: u64,
+        record: bool,
+        result: Result<OpenDirectory, String>,
+    },
+    File {
+        window: Window,
+        generation: u64,
+        path: PathBuf,
+        result: Result<OpenedFile, String>,
+    },
+}
+
+enum UiCommand {
+    OpenPath(PathBuf),
+    ToggleTheme,
+}
+
+pub struct MojiApp {
+    states: HashMap<Window, WindowState>,
+    next_window: u64,
+    dark: bool,
+    theme_initialized: bool,
+    tx: Sender<AppEvent>,
+    rx: Receiver<AppEvent>,
+    preview_tx: Sender<PreviewEvent>,
+    preview_rx: Receiver<PreviewEvent>,
+    save_tx: Option<Sender<SaveRequest>>,
+    instance_listener: Option<TcpListener>,
+    instance_rx: Option<Receiver<InstanceRequest>>,
+}
+
+impl MojiApp {
+    pub fn new(opened_file: Option<OpenedFile>, instance_listener: Option<TcpListener>) -> Self {
+        let (tx, rx) = channel();
+        let (preview_tx, preview_rx) = channel();
+        let mut states = HashMap::new();
+        states.insert(Window::MAIN, WindowState::new(opened_file));
+        Self {
+            states,
+            next_window: 1,
+            dark: false,
+            theme_initialized: false,
+            tx,
+            rx,
+            preview_tx,
+            preview_rx,
+            save_tx: None,
+            instance_listener,
+            instance_rx: None,
+        }
+    }
+
+    fn start_workers(&mut self, app: &mut AppControl<'_>) {
+        if self.save_tx.is_none() {
+            let (save_tx, save_rx) = channel::<SaveRequest>();
+            let tx = self.tx.clone();
+            let waker = app.waker();
+            std::thread::spawn(move || {
+                while let Ok(request) = save_rx.recv() {
+                    let result = fs::write(&request.path, &request.content).map_err(|error| {
+                        format!("无法保存 Markdown 文件 {}：{error}", request.path.display())
+                    });
+                    if let Err(error) = &result {
+                        eprintln!("{error}");
+                    }
+                    if let Some(completion) = request.completion {
+                        let _ = completion.send(result.clone());
+                    }
+                    let _ = tx.send(AppEvent::SaveFinished {
+                        window: request.window,
+                        generation: request.generation,
+                        result,
+                    });
+                    waker.wake();
+                }
+            });
+            self.save_tx = Some(save_tx);
+        }
+        if let Some(listener) = self.instance_listener.take() {
+            let (tx, rx) = channel();
+            crate::windows::listen_for_instances(listener, tx, app.waker());
+            self.instance_rx = Some(rx);
+        }
+    }
+
+    fn handle_event(&mut self, event: AppEvent) {
+        match event {
+            AppEvent::SaveFinished {
+                window,
+                generation,
+                result,
+            } => {
+                if let Some(state) = self.states.get_mut(&window)
+                    && state.save_generation == generation
+                {
+                    state.save_status = if result.is_ok() {
+                        SaveStatus::Saved
+                    } else {
+                        SaveStatus::Error
+                    };
+                    if let Err(error) = result {
+                        state.directory_error = Some(error);
+                    }
+                }
+            }
+            AppEvent::Directory {
+                window,
+                generation,
+                record,
+                result,
+            } => {
+                if let Some(state) = self.states.get_mut(&window)
+                    && state.directory_generation == generation
+                {
+                    state.directory_loading = false;
+                    match result {
+                        Ok(directory) => {
+                            if record {
+                                state.session.record_directory(directory.root.path.clone());
+                            }
+                            state.directory = Some(directory);
+                            state.directory_error = None;
+                        }
+                        Err(error) => state.directory_error = Some(error),
+                    }
+                }
+            }
+            AppEvent::File {
+                window,
+                generation,
+                path,
+                result,
+            } => {
+                if let Some(state) = self.states.get_mut(&window)
+                    && state.file_generation == generation
+                {
+                    state.file_loading = false;
+                    match result {
+                        Ok(file) => state.apply_opened_file(file),
+                        Err(error) => {
+                            state.directory_error =
+                                Some(format!("打开文件失败 {}：{error}", path.display()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_instance(&mut self, request: InstanceRequest, app: &mut AppControl<'_>) {
+        match request.path {
+            Some(path) => self.open_path_update(path, app),
+            None => {
+                if let Some(window) = app.windows().first().copied() {
+                    app.focus_window(window);
+                } else {
+                    let state = WindowState::new(None);
+                    self.states.insert(Window::MAIN, state);
+                    app.open_window(Window::MAIN, crate::windows::options("墨记 — 桌面笔记"));
+                }
+            }
+        }
+    }
+
+    fn open_path_update(&mut self, path: PathBuf, app: &mut AppControl<'_>) {
+        let display_path = path.clone();
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(error) => {
+                if let Some(state) = self.states.get_mut(&Window::MAIN) {
+                    state.directory_error =
+                        Some(format!("打开文件失败 {}：{error}", display_path.display()));
+                }
+                return;
+            }
+        };
+        if let Some(window) = self
+            .find_file(&path)
+            .filter(|window| app.windows().contains(window))
+        {
+            app.focus_window(window);
+            if let Some(state) = self.states.get_mut(&window) {
+                state.reload_file(window, path, &self.tx, &app.waker());
+            }
+            return;
+        }
+        match crate::model::open_markdown(path) {
+            Ok(file) => {
+                let (window, state, options) = self.new_document(file);
+                self.states.insert(window, state);
+                app.open_window(window, options);
+            }
+            Err(error) => {
+                if let Some(state) = self.states.get_mut(&Window::MAIN) {
+                    state.directory_error =
+                        Some(format!("打开文件失败 {}：{error}", display_path.display()));
+                }
+            }
+        }
+    }
+
+    fn open_path_ui(&mut self, from: Window, path: PathBuf, ui: &mut Ui<'_>) {
+        let display_path = path.clone();
+        let path = match path.canonicalize() {
+            Ok(path) => path,
+            Err(error) => {
+                if let Some(state) = self.states.get_mut(&from) {
+                    state.directory_error =
+                        Some(format!("打开文件失败 {}：{error}", display_path.display()));
+                }
+                return;
+            }
+        };
+        if let Some(window) = self
+            .find_file(&path)
+            .filter(|window| ui.is_window_open(*window))
+        {
+            ui.open_window(window, crate::windows::options("墨记"));
+            let waker = ui.waker();
+            if let Some(state) = self.states.get_mut(&window) {
+                state.reload_file(window, path, &self.tx, &waker);
+            }
+            return;
+        }
+        match crate::model::open_markdown(path) {
+            Ok(file) => {
+                let (window, state, options) = self.new_document(file);
+                self.states.insert(window, state);
+                ui.open_window(window, options);
+            }
+            Err(error) => {
+                if let Some(state) = self.states.get_mut(&from) {
+                    state.directory_error =
+                        Some(format!("打开文件失败 {}：{error}", display_path.display()));
+                }
+            }
+        }
+    }
+
+    fn find_file(&self, path: &Path) -> Option<Window> {
+        self.states.iter().find_map(|(window, state)| {
+            state
+                .external_file
+                .as_ref()
+                .filter(|file| file.path == path)
+                .map(|_| *window)
+        })
+    }
+
+    fn new_document(&mut self, file: OpenedFile) -> (Window, WindowState, Options) {
+        let window = Window::named(("document", self.next_window));
+        self.next_window = self.next_window.wrapping_add(1);
+        let options = crate::windows::options(&format!("{} — 墨记", file.note.display_title()));
+        let state = WindowState::new(Some(file));
+        (window, state, options)
+    }
+}
+
+impl App for MojiApp {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        if !self.theme_initialized {
+            self.dark = ui.theme().is_dark();
+            self.theme_initialized = true;
+        }
+        let window = ui.window();
+        if !self.states.contains_key(&window) {
+            ui.text("窗口已关闭");
+            return;
+        }
+        let mut commands = {
+            let state = self.states.get_mut(&window).expect("window state exists");
+            state.show_ui(
+                window,
+                ui,
+                self.dark,
+                &self.preview_tx,
+                &self.save_tx,
+                &self.tx,
+            )
+        };
+        for command in commands.drain(..) {
+            match command {
+                UiCommand::OpenPath(path) => self.open_path_ui(window, path, ui),
+                UiCommand::ToggleTheme => {
+                    self.dark = !self.dark;
+                    ui.set_appearance(if self.dark {
+                        Appearance::Dark
+                    } else {
+                        Appearance::Light
+                    });
+                }
+            }
+        }
+    }
+
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        self.start_workers(app);
+        let events = self.rx.try_iter().collect::<Vec<_>>();
+        for event in events {
+            self.handle_event(event);
+        }
+        let previews = self.preview_rx.try_iter().collect::<Vec<_>>();
+        for event in previews {
+            let window = match &event {
+                PreviewEvent::Parsed { window, .. }
+                | PreviewEvent::Image { window, .. }
+                | PreviewEvent::Mermaid { window, .. }
+                | PreviewEvent::Latex { window, .. } => *window,
+            };
+            if let Some(state) = self.states.get_mut(&window) {
+                state.preview.apply(event);
+            }
+        }
+        let requests = self
+            .instance_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for request in requests {
+            self.handle_instance(request, app);
+        }
+        if app.windows().is_empty() {
+            app.quit();
+        }
+    }
+
+    fn close_requested(&mut self, window: Window) -> bool {
+        if let Some(state) = self.states.get_mut(&window) {
+            state.persist_sync(&self.save_tx, window);
+            return state.save_status != SaveStatus::Error;
+        }
+        true
+    }
+}
+
+struct WindowState {
     repo: Box<dyn NotesRepo>,
-    /// 当前视图使用的笔记缓存（与 repo 同步）。
     notes: Vec<Note>,
     selected_id: Option<u64>,
     external_file: Option<ExternalFile>,
     directory: Option<OpenDirectory>,
+    pending_directory: Option<PathBuf>,
     directory_loading: bool,
+    directory_generation: u64,
+    file_loading: bool,
+    file_generation: u64,
     directory_error: Option<String>,
     session: SessionStore,
-    app_menu_bar: Entity<AppMenuBar>,
-
-    search: Entity<InputState>,
-    title: Entity<InputState>,
-    editor: Entity<TextareaState>,
-    preview_state: Entity<TextViewState>,
-    mermaid: MermaidPlugin,
-    latex_block: LatexPlugin,
-    latex_inline: LatexPlugin,
-
-    preview: bool,
-    resizing: bool,
-    resize_focus: Option<FocusHandle>,
-    dark: bool,
+    search: String,
+    preview: Preview,
+    preview_mode: bool,
+    preview_due: Option<Instant>,
     save_status: SaveStatus,
     save_generation: u64,
-    save_sender: Sender<SaveRequest>,
-
-    focus_handle: FocusHandle,
-    _subscriptions: Vec<Subscription>,
-    _preview_task: Option<Task<()>>,
-    _resize_task: Option<Task<()>>,
-    _directory_task: Option<Task<()>>,
-    _file_task: Option<Task<()>>,
-    _save_task: Option<Task<()>>,
-    _write_task: Task<()>,
-    _instance_task: Option<Task<()>>,
+    save_due: Option<Instant>,
+    sidebar_width: f32,
+    editor_width: f32,
+    focus_search: bool,
+    focus_title: bool,
+    focus_editor: bool,
+    confirm_delete: Option<u64>,
 }
 
-impl NotesApp {
-    pub fn new(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        opened_file: Option<OpenedFile>,
-        app_menu_bar: Entity<AppMenuBar>,
-        instance_listener: Option<TcpListener>,
-    ) -> Self {
+impl WindowState {
+    fn new(opened_file: Option<OpenedFile>) -> Self {
         let mut session = SessionStore::load();
-        let restore_directory = session.last_directory().map(PathBuf::from);
+        let pending_directory = session.last_directory().map(PathBuf::from);
         let mut opened_file = opened_file;
         let explicit_file = opened_file.is_some();
         let mut restore_error = None;
-        if opened_file.is_none() {
-            if let Some(path) = session.last_file().map(PathBuf::from) {
-                match crate::model::open_markdown(path) {
-                    Ok(file) => opened_file = Some(file),
-                    Err(error) => restore_error = Some(format!("恢复上次文件失败：{error}")),
-                }
+        if opened_file.is_none()
+            && let Some(path) = session.last_file().map(PathBuf::from)
+        {
+            match crate::model::open_markdown(path) {
+                Ok(file) => opened_file = Some(file),
+                Err(error) => restore_error = Some(format!("恢复上次文件失败：{error}")),
             }
         }
-        if explicit_file {
-            if let Some(file) = &opened_file {
-                session.record_file(file.path.clone());
-            }
+        if explicit_file && let Some(file) = &opened_file {
+            session.record_file(file.path.clone());
         }
 
         let mut repo: Box<dyn NotesRepo> = Box::new(InMemoryRepo::seeded());
@@ -182,197 +454,45 @@ impl NotesApp {
             repo.update(file.note);
         }
         let mut notes = repo.list();
-        notes.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then(b.updated_at.cmp(&a.updated_at))
-        });
-        let first = opened_id
-            .and_then(|id| notes.iter().find(|note| note.id == id).cloned())
-            .or_else(|| notes.first().cloned());
-        if opened_id.is_some() {
-            if let Some(note) = &first {
-                window.set_window_title(&format!("{} — 墨记", note.display_title()));
-            }
-        }
-
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索笔记"));
-        let title = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("未命名笔记")
-                .default_value(first.as_ref().map(|n| n.title.clone()).unwrap_or_default())
-        });
-        let initial_text = first
-            .as_ref()
-            .map(|note| note.content.clone())
-            .unwrap_or_default();
-        let editor = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("开始写作…支持 Markdown 语法")
-                .default_value(initial_text.clone())
-        });
-        let preview_state = cx.new(|cx| {
-            TextViewState::markdown(&initial_text, cx)
-                .selectable(true)
-                .scrollable(true)
-        });
-        let mermaid = MermaidPlugin::new(&preview_state);
-        let latex_block = LatexPlugin::block(&preview_state);
-        let latex_inline = LatexPlugin::inline(&preview_state);
-
-        let (save_sender, save_receiver) = unbounded::<SaveRequest>();
-        let _write_task = cx.spawn(async move |this, cx| {
-            while let Ok(request) = save_receiver.recv().await {
-                let generation = request.generation;
-                let result = cx
-                    .background_spawn(async move {
-                        fs::write(&request.path, &request.content).map_err(|error| {
-                            format!("无法保存 Markdown 文件 {}：{error}", request.path.display())
-                        })
-                    })
-                    .await;
-                if let Err(error) = &result {
-                    eprintln!("{error}");
-                }
-                let _ = this.update(cx, |this, cx| {
-                    if this.save_generation == generation {
-                        this.save_status = if result.is_ok() {
-                            SaveStatus::Saved
-                        } else {
-                            SaveStatus::Error
-                        };
-                        cx.notify();
-                    }
-                });
-            }
-        });
-
-        let focus_handle = cx.focus_handle();
-
-        let _subscriptions = vec![
-            cx.observe_window_bounds(window, |this, window, cx| {
-                this.on_window_resize(window, cx);
-            }),
-            cx.subscribe_in(
-                &search,
-                window,
-                |_this, _state, _ev: &InputEvent, _window, cx| {
-                    // 搜索框内容变化时重新过滤列表。
-                    cx.notify();
-                },
-            ),
-            cx.subscribe_in(
-                &title,
-                window,
-                |this, state, ev: &InputEvent, _window, cx| {
-                    if matches!(ev, InputEvent::Change) {
-                        let value = state.read(cx).value();
-                        this.on_title_input(value, cx);
-                    }
-                },
-            ),
-            cx.subscribe_in(
-                &editor,
-                window,
-                |this, state, ev: &InputEvent, _window, cx| {
-                    if matches!(ev, InputEvent::Change) {
-                        let value = state.read(cx).value();
-                        this.on_content_input(value, cx);
-                    }
-                },
-            ),
-        ];
-
-        // 启动后把焦点放到搜索框，方便直接输入关键字。
-        let search_for_focus = search.clone();
-        window.defer(cx, move |window, cx| {
-            search_for_focus.update(cx, |state, cx| state.focus(window, cx));
-        });
-
-        let mut app = Self {
+        sort_notes(&mut notes);
+        let selected_id = opened_id.or_else(|| notes.first().map(|note| note.id));
+        Self {
             repo,
             notes,
-            selected_id: first.map(|n| n.id),
+            selected_id,
             external_file,
             directory: None,
+            pending_directory,
             directory_loading: false,
+            directory_generation: 0,
+            file_loading: false,
+            file_generation: 0,
             directory_error: restore_error,
             session,
-            app_menu_bar,
-            search,
-            title,
-            editor,
-            preview_state,
-            mermaid,
-            latex_block,
-            latex_inline,
-            preview: false,
-            resizing: false,
-            resize_focus: None,
-            dark: false,
+            search: String::new(),
+            preview: Preview::default(),
+            preview_mode: false,
+            preview_due: Some(Instant::now()),
             save_status: SaveStatus::Saved,
             save_generation: 0,
-            save_sender,
-            focus_handle,
-            _subscriptions,
-            _preview_task: None,
-            _resize_task: None,
-            _directory_task: None,
-            _file_task: None,
-            _save_task: None,
-            _write_task,
-            _instance_task: None,
-        };
-        if let Some(path) = restore_directory {
-            app.load_directory(path, window, cx, false);
+            save_due: None,
+            sidebar_width: 304.0,
+            editor_width: 480.0,
+            focus_search: true,
+            focus_title: false,
+            focus_editor: false,
+            confirm_delete: None,
         }
-        if let Some(listener) = instance_listener {
-            app.listen_for_instance_requests(listener, window, cx);
-        }
-        app
-    }
-
-    fn listen_for_instance_requests(
-        &mut self,
-        listener: TcpListener,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let listener = Arc::new(listener);
-        self._instance_task = Some(cx.spawn_in(window, async move |this, window| {
-            loop {
-                let request = {
-                    let listener = listener.clone();
-                    window
-                        .background_executor()
-                        .spawn(async move { crate::instance::receive(&listener) })
-                        .await
-                };
-                match request {
-                    Ok(request) => {
-                        if this
-                            .update_in(window, |this, window, cx| {
-                                window.activate_window();
-                                if let Some(path) = request.path {
-                                    this.open_directory_file(path, window, cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(error) => eprintln!("无法读取已有窗口请求：{error}"),
-                }
-            }
-        }));
     }
 
     fn selected_note(&self) -> Option<&Note> {
         let id = self.selected_id?;
-        self.notes.iter().find(|n| n.id == id)
+        self.notes.iter().find(|note| note.id == id)
+    }
+
+    fn selected_note_mut(&mut self) -> Option<&mut Note> {
+        let id = self.selected_id?;
+        self.notes.iter_mut().find(|note| note.id == id)
     }
 
     fn current_file_path(&self) -> Option<PathBuf> {
@@ -383,1197 +503,1028 @@ impl NotesApp {
             .map(|file| file.path.clone())
     }
 
-    fn paste_images(&mut self, images: Vec<Image>, window: &mut Window, cx: &mut Context<Self>) {
-        let note_path = self.current_file_path();
-        let mut destinations = Vec::new();
-        for image in images {
-            match crate::clipboard::save_pasted_image(&image, note_path.as_deref()) {
-                Ok(destination) => destinations.push(destination),
-                Err(error) => {
-                    self.directory_error = Some(format!("保存粘贴图片失败：{error}"));
-                    cx.notify();
-                    return;
-                }
-            }
-        }
-        if destinations.is_empty() {
-            return;
-        }
-        let markdown = destinations
-            .into_iter()
-            .map(|destination| format!("![图片](<{destination}>)"))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        self.editor
-            .update(cx, |state, cx| state.replace(markdown, window, cx));
-        self.directory_error = None;
-        cx.notify();
-    }
-
-    fn set_preview_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self._preview_task = None;
-        self.preview_state
-            .update(cx, |state, cx| state.set_text(text, cx));
-    }
-
-    fn on_window_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let was_resizing = self.resizing;
-        if !was_resizing {
-            self.resize_focus = window.focused(cx);
-        }
-        self.resizing = true;
-        self._resize_task = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(RESIZE_DEBOUNCE).await;
-            let focus = this
-                .update_in(cx, |this, _window, cx| {
-                    this.resizing = false;
-                    cx.notify();
-                    this.resize_focus.take()
-                })
-                .ok()
-                .flatten();
-            cx.background_executor()
-                .timer(Duration::from_millis(50))
-                .await;
-            if let Some(focus) = focus {
-                let _ = this.update_in(cx, move |_, window, cx| focus.focus(window, cx));
-            }
-        }));
-        if !was_resizing {
-            cx.notify();
-        }
-    }
-
-    fn select_note(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(note) = self.notes.iter().find(|n| n.id == id).cloned() else {
-            return;
-        };
+    fn select_note(&mut self, id: u64) {
         self.selected_id = Some(id);
-        window.set_window_title(&format!("{} — 墨记", note.display_title()));
-        self.title.update(cx, |state, cx| {
-            state.set_value(note.title.clone(), window, cx)
-        });
-        self.editor.update(cx, |state, cx| {
-            state.set_value(note.content.clone(), window, cx)
-        });
-        self.set_preview_text(&note.content, cx);
         self.save_status = SaveStatus::Saved;
-        cx.notify();
+        self.preview_due = Some(Instant::now());
     }
 
-    fn apply_opened_file(&mut self, file: OpenedFile, window: &mut Window, cx: &mut Context<Self>) {
-        window.set_window_title(&format!("{} — 墨记", file.note.display_title()));
+    fn apply_opened_file(&mut self, file: OpenedFile) {
         self.session.record_file(file.path.clone());
         self.external_file = Some(ExternalFile {
             note_id: file.note.id,
             path: file.path.clone(),
         });
         self.selected_id = Some(file.note.id);
-        self.repo.update(file.note.clone());
+        self.repo.update(file.note);
         self.notes = self.repo.list();
-        self.title.update(cx, |state, cx| {
-            state.set_value(file.note.title.clone(), window, cx)
-        });
-        self.editor.update(cx, |state, cx| {
-            state.set_value(file.note.content.clone(), window, cx)
-        });
-        self.set_preview_text(&file.note.content, cx);
-        self.preview = false;
+        sort_notes(&mut self.notes);
+        self.preview_mode = false;
+        self.preview = Preview::default();
+        self.preview_due = Some(Instant::now());
         self.directory_error = None;
         self.save_status = SaveStatus::Saved;
-        cx.notify();
     }
 
-    fn open_directory_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let is_current_file = self.current_file_path().as_deref() == Some(path.as_path());
-        let reload_saved_file = is_current_file && self.save_status == SaveStatus::Saved;
-        let pending_content = (is_current_file && !reload_saved_file)
-            .then(|| self.editor.read(cx).value().to_string());
-        self._save_task = None;
-        if !reload_saved_file {
-            self.persist(cx);
-        }
-        let display_path = path.clone();
-        self._file_task = Some(cx.spawn_in(window, async move |this, window| {
-            let result = window
-                .background_executor()
-                .spawn(async move {
-                    if let Some(content) = pending_content {
-                        fs::write(&path, content)?;
-                    }
-                    crate::model::open_markdown(path)
-                })
-                .await;
-            let _ = this.update_in(window, |this, window, cx| match result {
-                Ok(file) => this.apply_opened_file(file, window, cx),
-                Err(error) => {
-                    this.directory_error =
-                        Some(format!("打开文件失败 {}：{error}", display_path.display()));
-                    cx.notify();
-                }
+    fn reload_file(&mut self, window: Window, path: PathBuf, tx: &Sender<AppEvent>, waker: &Waker) {
+        let pending = (self.current_file_path().as_deref() == Some(path.as_path())
+            && self.save_status != SaveStatus::Saved)
+            .then(|| {
+                self.selected_note()
+                    .map(|note| note.content.clone())
+                    .unwrap_or_default()
             });
-        }));
-    }
-
-    fn on_open_directory_action(
-        &mut self,
-        _: &OpenDirectoryAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_directory(window, cx);
-    }
-
-    fn open_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.directory_error = None;
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择要打开的目录".into()),
+        self.save_due = None;
+        self.file_loading = true;
+        self.file_generation = self.file_generation.wrapping_add(1);
+        let generation = self.file_generation;
+        let tx = tx.clone();
+        let waker = waker.clone();
+        std::thread::spawn(move || {
+            let result = (|| {
+                if let Some(content) = pending {
+                    fs::write(&path, content).map_err(|error| error.to_string())?;
+                }
+                crate::model::open_markdown(path.clone()).map_err(|error| error.to_string())
+            })();
+            let _ = tx.send(AppEvent::File {
+                window,
+                generation,
+                path,
+                result,
+            });
+            waker.wake();
         });
-        cx.spawn_in(window, async move |this, window| {
-            let path = match paths.await {
-                Ok(Ok(Some(paths))) => paths.into_iter().next(),
-                Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(error)) => {
-                    let _ = this.update_in(window, |this, _window, cx| {
-                        this.directory_error = Some(format!("打开目录失败：{error}"));
-                        cx.notify();
-                    });
-                    return;
-                }
-            };
-            let Some(path) = path else {
-                return;
-            };
-            let _ = this.update_in(window, |this, window, cx| {
-                this.load_directory(path, window, cx, true);
-            });
-        })
-        .detach();
-        cx.notify();
     }
 
     fn load_directory(
         &mut self,
+        window: Window,
         path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
         record: bool,
+        tx: &Sender<AppEvent>,
+        waker: &Waker,
     ) {
         self.directory_loading = true;
+        self.directory_generation = self.directory_generation.wrapping_add(1);
+        let generation = self.directory_generation;
         self.directory_error = None;
-        self._directory_task = Some(cx.spawn_in(window, async move |this, window| {
-            let result = window
-                .background_executor()
-                .spawn(async move { OpenDirectory::read(path) })
-                .await;
-            let _ = this.update_in(window, |this, _window, cx| {
-                this.directory_loading = false;
-                match result {
-                    Ok(directory) => {
-                        if record {
-                            this.session.record_directory(directory.root.path.clone());
-                        }
-                        this.directory = Some(directory);
-                        this.directory_error = None;
-                    }
-                    Err(error) => {
-                        this.directory_error = Some(format!("打开目录失败：{error}"));
-                    }
-                }
-                cx.notify();
+        let tx = tx.clone();
+        let waker = waker.clone();
+        std::thread::spawn(move || {
+            let result =
+                OpenDirectory::read(path).map_err(|error| format!("打开目录失败：{error}"));
+            let _ = tx.send(AppEvent::Directory {
+                window,
+                generation,
+                record,
+                result,
             });
-        }));
-        cx.notify();
+            waker.wake();
+        });
     }
 
-    fn close_directory(&mut self, cx: &mut Context<Self>) {
-        self._directory_task = None;
+    fn close_directory(&mut self) {
+        self.directory_generation = self.directory_generation.wrapping_add(1);
         self.directory = None;
         self.directory_loading = false;
         self.directory_error = None;
         self.session.close_directory();
-        cx.notify();
     }
 
-    fn close_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_file(&mut self, save_tx: &Option<Sender<SaveRequest>>, window: Window) {
         if self.external_file.is_none() {
             return;
         }
-        self._save_task = None;
-        self.persist(cx);
-        self._file_task = None;
-        let file = self.external_file.take().expect("external file must exist");
+        self.file_generation = self.file_generation.wrapping_add(1);
+        self.file_loading = false;
+        self.persist_sync(save_tx, window);
+        if self.save_status == SaveStatus::Error {
+            return;
+        }
+        let file = self.external_file.take().expect("external file exists");
         self.repo.delete(file.note_id);
         self.notes = self.repo.list();
-        self.notes.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then(b.updated_at.cmp(&a.updated_at))
-        });
-
-        match self.notes.first().cloned() {
-            Some(next) => {
-                window.set_window_title(&format!("{} — 墨记", next.display_title()));
-                self.selected_id = Some(next.id);
-                self.title
-                    .update(cx, |state, cx| state.set_value(next.title, window, cx));
-                self.editor.update(cx, |state, cx| {
-                    state.set_value(next.content.clone(), window, cx)
-                });
-                self.set_preview_text(&next.content, cx);
-            }
-            None => {
-                window.set_window_title("墨记 — 桌面笔记");
-                self.selected_id = None;
-                self.title
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                self.editor
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                self.set_preview_text("", cx);
-            }
-        }
+        sort_notes(&mut self.notes);
+        self.selected_id = self.notes.first().map(|note| note.id);
+        self.preview = Preview::default();
+        self.preview_due = Some(Instant::now());
         self.session.close_file();
         self.directory_error = None;
         self.save_status = SaveStatus::Saved;
-        cx.notify();
     }
 
-    fn on_close_file_click(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_file(window, cx);
-    }
-
-    fn close_recent(
-        &mut self,
-        path: PathBuf,
-        kind: RecentKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let active = match kind {
-            RecentKind::File => self
-                .external_file
-                .as_ref()
-                .is_some_and(|file| file.path == path && self.selected_id == Some(file.note_id)),
-            RecentKind::Directory => self
-                .directory
-                .as_ref()
-                .is_some_and(|directory| directory.root.path == path),
-        };
-        self.session.remove_recent(&path, kind);
-        match (kind, active) {
-            (RecentKind::File, true) => self.close_file(window, cx),
-            (RecentKind::Directory, true) => self.close_directory(cx),
-            _ => cx.notify(),
-        }
-    }
-
-    fn create_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn create_note(&mut self) {
+        self.file_generation = self.file_generation.wrapping_add(1);
+        self.file_loading = false;
         let note = self.repo.create("未命名笔记".to_string(), String::new());
         self.notes = self.repo.list();
         self.selected_id = Some(note.id);
-        self.preview = true;
-        self.title
-            .update(cx, |state, cx| state.set_value("未命名笔记", window, cx));
-        self.editor
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.set_preview_text("", cx);
+        self.preview_mode = true;
+        self.preview_due = Some(Instant::now());
         self.save_status = SaveStatus::Saved;
-        // 新笔记直接聚焦标题，马上可以改名。
-        self.title.update(cx, |state, cx| state.focus(window, cx));
-        cx.notify();
+        self.focus_title = true;
     }
 
-    fn delete_note(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete_note(&mut self, id: u64) {
         if !self.repo.delete(id) {
             return;
         }
+        self.file_generation = self.file_generation.wrapping_add(1);
+        self.file_loading = false;
         self.notes = self.repo.list();
-        self.notes.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then(b.updated_at.cmp(&a.updated_at))
-        });
-
-        match self.notes.first().cloned() {
-            Some(next) => {
-                self.selected_id = Some(next.id);
-                self.title
-                    .update(cx, |state, cx| state.set_value(next.title, window, cx));
-                self.editor.update(cx, |state, cx| {
-                    state.set_value(next.content.clone(), window, cx)
-                });
-                self.set_preview_text(&next.content, cx);
-            }
-            None => {
-                self.selected_id = None;
-                self.title
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                self.editor
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-                self.set_preview_text("", cx);
-            }
-        }
+        sort_notes(&mut self.notes);
+        self.selected_id = self.notes.first().map(|note| note.id);
+        self.preview = Preview::default();
+        self.preview_due = Some(Instant::now());
         self.save_status = SaveStatus::Saved;
-        cx.notify();
     }
 
-    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.selected_id else {
-            return;
-        };
-        let snapshot = if let Some(note) = self.notes.iter_mut().find(|n| n.id == id) {
+    fn toggle_pin(&mut self) {
+        if let Some(note) = self.selected_note_mut() {
             note.pinned = !note.pinned;
             note.updated_at = now_secs();
-            Some(note.clone())
-        } else {
-            None
-        };
-        if let Some(snapshot) = snapshot {
+            let snapshot = note.clone();
             self.repo.update(snapshot);
-            cx.notify();
         }
     }
 
-    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.dark = !self.dark;
-        let mode = if self.dark {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        };
-        Theme::change(mode, None, cx);
-        cx.notify();
-    }
-
-    fn on_title_input(&mut self, value: SharedString, cx: &mut Context<Self>) {
-        let Some(id) = self.selected_id else {
-            return;
-        };
-        let changed = if let Some(note) = self.notes.iter_mut().find(|n| n.id == id) {
-            if note.title == value.as_ref() {
-                false
-            } else {
-                note.title = value.to_string();
-                true
-            }
-        } else {
-            false
-        };
-        if changed {
-            self.mark_dirty(cx);
-        }
-    }
-
-    fn on_content_input(&mut self, value: SharedString, cx: &mut Context<Self>) {
-        let Some(id) = self.selected_id else {
-            return;
-        };
-        let changed = if let Some(note) = self.notes.iter_mut().find(|n| n.id == id) {
-            if note.content == value.as_ref() {
-                false
-            } else {
-                note.content = value.to_string();
-                true
-            }
-        } else {
-            false
-        };
-        if changed {
-            self._preview_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(PREVIEW_DEBOUNCE).await;
-                let _ = this.update(cx, |this, cx| {
-                    this.preview_state
-                        .update(cx, |state, cx| state.set_text(value.as_ref(), cx));
-                });
-            }));
-            self.mark_dirty(cx);
-        }
-    }
-
-    /// 先显示「保存中…」，防抖 700ms 后写入仓库及外部文件。
-    fn mark_dirty(&mut self, cx: &mut Context<Self>) {
-        self.save_generation = self.save_generation.wrapping_add(1);
+    fn mark_dirty(&mut self) {
         self.save_status = SaveStatus::Saving;
-        self._save_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(700))
-                .await;
-            let _ = this.update(cx, |this, cx| this.persist(cx));
-        }));
-        cx.notify();
+        self.save_due = Some(Instant::now() + SAVE_DEBOUNCE);
+        self.preview_due = Some(Instant::now() + PREVIEW_DEBOUNCE);
     }
 
-    fn persist(&mut self, cx: &mut Context<Self>) {
+    fn persist(&mut self, save_tx: &Option<Sender<SaveRequest>>, window: Window) {
+        self.save_due = None;
         self.save_generation = self.save_generation.wrapping_add(1);
         let generation = self.save_generation;
-        let Some(id) = self.selected_id else {
+        let Some(note) = self.selected_note_mut() else {
             self.save_status = SaveStatus::Saved;
-            cx.notify();
             return;
         };
-        let title = self.title.read(cx).value().to_string();
-        let content = self.editor.read(cx).value().to_string();
-        let snapshot = if let Some(note) = self.notes.iter_mut().find(|n| n.id == id) {
-            note.title = title;
-            note.content = content;
-            note.updated_at = now_secs();
-            Some(note.clone())
-        } else {
-            None
-        };
+        note.updated_at = now_secs();
+        let snapshot = note.clone();
+        self.repo.update(snapshot.clone());
         self.save_status = SaveStatus::Saved;
-        if let Some(snapshot) = snapshot {
-            let request = self
-                .external_file
-                .as_ref()
-                .filter(|file| file.note_id == snapshot.id)
-                .map(|file| SaveRequest {
-                    generation,
-                    path: file.path.clone(),
-                    content: snapshot.content.clone(),
-                });
-            self.repo.update(snapshot);
-            if let Some(request) = request {
-                self.save_status = SaveStatus::Saving;
-                if self.save_sender.try_send(request).is_err() {
-                    eprintln!("无法保存 Markdown 文件：后台保存队列已关闭");
+        if let Some(file) = self
+            .external_file
+            .as_ref()
+            .filter(|file| file.note_id == snapshot.id)
+        {
+            self.save_status = SaveStatus::Saving;
+            let request = SaveRequest {
+                window,
+                generation,
+                path: file.path.clone(),
+                content: snapshot.content,
+                completion: None,
+            };
+            if let Some(tx) = save_tx {
+                if tx.send(request).is_err() {
                     self.save_status = SaveStatus::Error;
+                    self.directory_error = Some("后台保存队列已关闭".to_string());
                 }
+            } else {
+                self.save_status = SaveStatus::Error;
             }
         }
-        cx.notify();
     }
 
-    // ------------------------------------------------------------------
-    // actions（键盘快捷键 / 按钮共用）
-    // ------------------------------------------------------------------
-
-    fn on_new_note(&mut self, _: &NewNote, window: &mut Window, cx: &mut Context<Self>) {
-        self.create_note(window, cx);
-    }
-
-    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
-        self.search.update(cx, |state, cx| state.focus(window, cx));
-    }
-
-    fn on_save_now(&mut self, _: &SaveNow, _window: &mut Window, cx: &mut Context<Self>) {
-        // 取消进行中的防抖任务，立刻保存。
-        self._save_task = None;
-        self.persist(cx);
-    }
-
-    fn toggle_preview_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.preview = !self.preview;
-        if self.preview {
-            let editor = self.editor.clone();
-            cx.spawn_in(window, async move |_, window| {
-                window
-                    .background_executor()
-                    .timer(Duration::from_millis(50))
-                    .await;
-                let _ = window.update(|window, cx| {
-                    editor.update(cx, |state, cx| state.focus(window, cx));
-                });
-            })
-            .detach();
-        }
-        cx.notify();
-    }
-
-    fn on_toggle_preview(
-        &mut self,
-        _: &TogglePreview,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_preview_mode(window, cx);
-    }
-
-    fn on_new_click(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.create_note(window, cx);
-    }
-
-    fn on_preview_click(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_preview_mode(window, cx);
-    }
-
-    fn on_pin_click(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_pin(cx);
-    }
-
-    fn on_theme_click(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_theme(cx);
-    }
-
-    fn on_delete_click(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.selected_id else {
+    fn persist_sync(&mut self, save_tx: &Option<Sender<SaveRequest>>, window: Window) {
+        self.save_due = None;
+        self.save_generation = self.save_generation.wrapping_add(1);
+        let generation = self.save_generation;
+        let Some(note) = self.selected_note_mut() else {
             return;
         };
+        note.updated_at = now_secs();
+        let snapshot = note.clone();
+        self.repo.update(snapshot.clone());
+        let Some(file) = self
+            .external_file
+            .as_ref()
+            .filter(|file| file.note_id == snapshot.id)
+        else {
+            self.save_status = SaveStatus::Saved;
+            return;
+        };
+        self.save_status = SaveStatus::Saving;
+        let result = if let Some(tx) = save_tx {
+            let (completion, wait) = channel();
+            let request = SaveRequest {
+                window,
+                generation,
+                path: file.path.clone(),
+                content: snapshot.content,
+                completion: Some(completion),
+            };
+            match tx.send(request) {
+                Ok(()) => wait
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap_or_else(|error| Err(format!("等待保存完成失败：{error}"))),
+                Err(error) => Err(format!("后台保存队列已关闭：{error}")),
+            }
+        } else {
+            fs::write(&file.path, &snapshot.content)
+                .map_err(|error| format!("保存失败 {}：{error}", file.path.display()))
+        };
+        match result {
+            Ok(()) => self.save_status = SaveStatus::Saved,
+            Err(error) => {
+                self.save_status = SaveStatus::Error;
+                self.directory_error = Some(error);
+            }
+        }
+    }
+
+    fn tick(
+        &mut self,
+        window: Window,
+        ui: &mut Ui<'_>,
+        tx: &Sender<AppEvent>,
+        preview_tx: &Sender<PreviewEvent>,
+        save_tx: &Option<Sender<SaveRequest>>,
+        commands: &mut Vec<UiCommand>,
+    ) {
+        if let Some(path) = self.pending_directory.take() {
+            let waker = ui.waker();
+            self.load_directory(window, path, false, tx, &waker);
+        }
+        if self.save_due.is_some_and(|due| due <= Instant::now()) {
+            self.persist(save_tx, window);
+        } else if let Some(due) = self.save_due {
+            ui.request_repaint_after(due.saturating_duration_since(Instant::now()));
+        }
+        if self.preview_due.is_some_and(|due| due <= Instant::now()) {
+            self.preview_due = None;
+            let content = self
+                .selected_note()
+                .map(|note| note.content.clone())
+                .unwrap_or_default();
+            let waker = ui.waker();
+            self.preview.parse(window, &content, preview_tx, &waker);
+        } else if let Some(due) = self.preview_due {
+            ui.request_repaint_after(due.saturating_duration_since(Instant::now()));
+        }
+        for path in ui.dropped_files().to_vec() {
+            if is_markdown_path(&path) {
+                commands.push(UiCommand::OpenPath(path));
+            }
+        }
+        match ui.file_dialog_outcome(("open-file", window)) {
+            Some(FileDialogOutcome::Chosen(paths)) => {
+                if let Some(path) = paths.first() {
+                    commands.push(UiCommand::OpenPath(path.clone()));
+                }
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.directory_error = Some("系统无法显示文件选择对话框".to_string());
+            }
+            _ => {}
+        }
+        match ui.file_dialog_outcome(("open-directory", window)) {
+            Some(FileDialogOutcome::Chosen(paths)) => {
+                if let Some(path) = paths.first() {
+                    let waker = ui.waker();
+                    self.load_directory(window, path.clone(), true, tx, &waker);
+                }
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.directory_error = Some("系统无法显示目录选择对话框".to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn show_ui(
+        &mut self,
+        window: Window,
+        ui: &mut Ui<'_>,
+        dark: bool,
+        preview_tx: &Sender<PreviewEvent>,
+        save_tx: &Option<Sender<SaveRequest>>,
+        tx: &Sender<AppEvent>,
+    ) -> Vec<UiCommand> {
+        let mut commands = Vec::new();
+        self.tick(window, ui, tx, preview_tx, save_tx, &mut commands);
+        self.handle_actions(window, ui, save_tx, tx);
+        ui.menu_bar().children(|ui| {
+            ui.menu("文件").children(|ui| {
+                ui.menu_item("打开文件…").action(Command::OpenFile);
+                ui.menu_item("打开目录…").action(Command::OpenDirectory);
+                ui.menu_item("刷新当前文档").action(Command::Refresh);
+            });
+        });
         let title = self
             .selected_note()
             .map(|note| note.display_title())
-            .unwrap_or_else(|| "这篇笔记".to_string());
-
-        let weak = cx.entity().downgrade();
-        window.open_alert_dialog(cx, move |alert, _window, _cx| {
-            let weak = weak.clone();
-            alert
-                .title("删除笔记")
-                .description(format!("确定要删除「{title}」吗？删除后无法恢复。"))
-                .show_cancel(true)
-                .ok_text("删除")
-                .cancel_text("取消")
-                .on_ok(move |_, window, cx| {
-                    let weak = weak.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = weak.update(cx, |this, cx| this.delete_note(id, window, cx));
-                    });
-                    true
-                })
-        });
-    }
-
-    // ------------------------------------------------------------------
-    // 渲染
-    // ------------------------------------------------------------------
-
-    fn note_item(&self, note: &Note, cx: &mut Context<Self>) -> SidebarMenuItem {
-        let id = note.id;
-        let selected = self.selected_id == Some(id);
-        let pinned = note.pinned;
-        let updated = note.updated_label();
-
-        SidebarMenuItem::new(note.display_title())
-            .icon(if pinned {
-                IconName::StarFill
-            } else {
-                IconName::FileText
-            })
-            .active(selected)
-            .suffix(move |_window, cx| {
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(updated.clone())
-            })
-            .on_click(cx.listener(move |this, _ev, window, cx| this.select_note(id, window, cx)))
-    }
-
-    fn recent_item(&self, entry: &RecentEntry, cx: &mut Context<Self>) -> SidebarMenuItem {
-        let path = entry.path.clone();
-        let kind = entry.kind;
-        let active = match kind {
-            RecentKind::File => self
-                .external_file
-                .as_ref()
-                .is_some_and(|file| file.path == path && self.selected_id == Some(file.note_id)),
-            RecentKind::Directory => self
-                .directory
-                .as_ref()
-                .is_some_and(|directory| directory.root.path == path),
-        };
-        let type_label = match kind {
-            RecentKind::File => "文档",
-            RecentKind::Directory => "目录",
-        };
-        let name = entry.name();
-        let close_path = path.clone();
-        let weak = cx.entity().downgrade();
-
-        SidebarMenuItem::new(name.clone())
-            .icon(match kind {
-                RecentKind::File => IconName::FileText,
-                RecentKind::Directory => IconName::Folder,
-            })
-            .active(active)
-            .accessibility_label(format!("{}，{}", entry.path.display(), type_label))
-            .suffix(move |_window, cx| {
-                let weak = weak.clone();
-                let close_path = close_path.clone();
-                h_flex()
-                    .items_center()
-                    .gap_1()
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(type_label),
-                    )
-                    .child(
-                        Button::new(format!("close-recent:{}", close_path.display()))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .tooltip("关闭并从最近打开中移除")
-                            .accessibility_label(format!("从最近打开中移除 {name}"))
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.close_recent(close_path.clone(), kind, window, cx)
-                                });
-                            }),
-                    )
-            })
-            .on_click(cx.listener(move |this, _ev, window, cx| match kind {
-                RecentKind::File => this.open_directory_file(path.clone(), window, cx),
-                RecentKind::Directory => this.load_directory(path.clone(), window, cx, true),
-            }))
-    }
-
-    fn directory_item(
-        &self,
-        node: &DirectoryNode,
-        depth: usize,
-        query: &str,
-        cx: &mut Context<Self>,
-    ) -> Option<SidebarMenuItem> {
-        if !node.matches(query) {
-            return None;
-        }
-        let children = node
-            .children
-            .iter()
-            .filter_map(|child| self.directory_item(child, depth + 1, query, cx))
-            .collect::<Vec<_>>();
-        if node.is_dir {
-            let weak = cx.entity().downgrade();
-            let name = node.name.clone();
-            Some(
-                SidebarMenuItem::new(name.clone())
-                    .icon(directory_icon(node, depth))
-                    .default_open(depth == 0)
-                    .click_to_open(true)
-                    .when(depth == 0, |this| {
-                        this.suffix(move |_window, _cx| {
-                            let weak = weak.clone();
-                            Button::new("close-directory")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .tooltip("关闭目录")
-                                .accessibility_label(format!("关闭目录 {name}"))
-                                .on_click(move |_, _window, cx| {
-                                    cx.stop_propagation();
-                                    let _ = weak.update(cx, |this, cx| this.close_directory(cx));
-                                })
-                        })
-                    })
-                    .children(children),
-            )
+            .unwrap_or_else(|| "墨记 — 桌面笔记".to_string());
+        ui.set_title(if title.contains("墨记") {
+            title
         } else {
-            let path = node.path.clone();
-            let selected = self
-                .external_file
-                .as_ref()
-                .is_some_and(|file| file.path == path && self.selected_id == Some(file.note_id));
-            let weak = cx.entity().downgrade();
-            let name = node.name.clone();
-            Some(
-                SidebarMenuItem::new(name.clone())
-                    .icon(directory_icon(node, depth))
-                    .active(selected)
-                    .disable(!node.is_markdown())
-                    .when(selected, |this| {
-                        this.suffix(move |_window, _cx| {
-                            let weak = weak.clone();
-                            Button::new("close-directory-file")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .tooltip("关闭文件（不删除原文件）")
-                                .accessibility_label(format!("关闭文件 {name}"))
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    let _ = weak.update(cx, |this, cx| this.close_file(window, cx));
-                                })
-                        })
-                    })
-                    .on_click(cx.listener(move |this, _ev, window, cx| {
-                        this.open_directory_file(path.clone(), window, cx)
-                    })),
-            )
+            format!("{title} — 墨记")
+        });
+
+        let mut sidebar_width = self.sidebar_width;
+        ui.resizable(&mut sidebar_width)
+            .min(230)
+            .max(430)
+            .first(|ui| {
+                self.show_sidebar(window, ui, tx, save_tx, &mut commands);
+            })
+            .second(|ui| {
+                ui.column().fill().children(|ui| {
+                    self.show_toolbar(window, ui, save_tx);
+                    self.show_content(window, ui, dark, preview_tx, save_tx, &mut commands);
+                    self.show_status_bar(ui);
+                });
+            });
+        self.sidebar_width = sidebar_width;
+
+        if let Some(id) = self.confirm_delete {
+            let title = self
+                .notes
+                .iter()
+                .find(|note| note.id == id)
+                .map(|note| note.display_title())
+                .unwrap_or_default();
+            if ui
+                .alert_dialog("delete-note", "删除笔记")
+                .description(format!("确定要删除「{title}」吗？删除后无法恢复。"))
+                .cancel("取消")
+                .confirm("删除")
+                .danger()
+                .confirmed()
+            {
+                self.delete_note(id);
+                self.confirm_delete = None;
+            }
+        }
+        commands
+    }
+
+    fn handle_actions(
+        &mut self,
+        window: Window,
+        ui: &mut Ui<'_>,
+        save_tx: &Option<Sender<SaveRequest>>,
+        tx: &Sender<AppEvent>,
+    ) {
+        if ui.action(Command::NewNote) {
+            self.create_note();
+        }
+        if ui.action(Command::FocusSearch) {
+            self.focus_search = true;
+        }
+        if ui.action(Command::SaveNow) {
+            self.persist(save_tx, window);
+        }
+        if ui.action(Command::TogglePreview) {
+            self.preview_mode = !self.preview_mode;
+            self.focus_editor = self.preview_mode;
+        }
+        if ui.action(Command::OpenFile) {
+            ui.show_file_dialog(
+                ("open-file", window),
+                FileDialog::open_file()
+                    .title("选择要打开的 Markdown 文件")
+                    .filter("Markdown", &["md", "markdown", "mdown", "mkd"]),
+            );
+        }
+        if ui.action(Command::OpenDirectory) {
+            ui.show_file_dialog(
+                ("open-directory", window),
+                FileDialog::open_folder().title("选择要打开的目录"),
+            );
+        }
+        if ui.action(Command::Refresh) {
+            self.refresh(window, ui, tx);
         }
     }
 
-    fn render_sidebar(&self, query: &str, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut visible: Vec<&Note> = self
-            .notes
-            .iter()
-            .filter(|note| note.matches(query))
-            .collect();
-        visible.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then(b.updated_at.cmp(&a.updated_at))
+    fn refresh(&mut self, window: Window, ui: &mut Ui<'_>, tx: &Sender<AppEvent>) {
+        let waker = ui.waker();
+        if let Some(path) = self.current_file_path() {
+            self.reload_file(window, path, tx, &waker);
+        }
+        if let Some(path) = self
+            .directory
+            .as_ref()
+            .map(|directory| directory.root.path.clone())
+        {
+            self.load_directory(window, path, false, tx, &waker);
+        }
+    }
+
+    fn show_sidebar(
+        &mut self,
+        window: Window,
+        ui: &mut Ui<'_>,
+        tx: &Sender<AppEvent>,
+        save_tx: &Option<Sender<SaveRequest>>,
+        commands: &mut Vec<UiCommand>,
+    ) {
+        ui.column().fill().bg_surface().children(|ui| {
+            ui.column().w_fill().p(12).gap(10).children(|ui| {
+                ui.row().w_fill().items_center().children(|ui| {
+                    ui.icon(IconName::Bookmark);
+                    ui.column().children(|ui| {
+                        ui.text("墨记").font_bold();
+                        ui.text("本地笔记 · CPUI").text_sm().muted();
+                    });
+                    ui.spacer();
+                    let dark = dark_icon(ui);
+                    if ui
+                        .button(if dark {
+                            "切换浅色主题"
+                        } else {
+                            "切换深色主题"
+                        })
+                        .icon(if dark { IconName::Sun } else { IconName::Moon })
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .tooltip("切换浅色 / 深色主题")
+                        .clicked()
+                    {
+                        commands.push(UiCommand::ToggleTheme);
+                    }
+                });
+                let response = ui
+                    .text_input(&mut self.search)
+                    .placeholder("搜索笔记")
+                    .icon(IconName::Search)
+                    .clearable()
+                    .autofocus()
+                    .response();
+                if std::mem::take(&mut self.focus_search) {
+                    ui.focus(&response);
+                }
+            });
+            let query = self.search.to_lowercase();
+            ui.scroll().w_fill().h_fill().px(8).children(|ui| {
+                self.show_recent(window, ui, tx, save_tx, &query, commands);
+                if self.directory_loading {
+                    ui.text("正在读取目录…").muted().text_sm();
+                }
+                if let Some(error) = self.directory_error.clone() {
+                    ui.alert(error).warning();
+                }
+                let mut close_directory = false;
+                if let Some(directory) = &self.directory {
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.sidebar_label("目录");
+                        ui.spacer();
+                        if ui
+                            .button("关闭目录")
+                            .icon(IconName::Close)
+                            .ghost()
+                            .small()
+                            .icon_only()
+                            .tooltip("关闭目录")
+                            .clicked()
+                        {
+                            close_directory = true;
+                        }
+                    });
+                    let mut selected = self.current_file_path();
+                    let before = selected.clone();
+                    ui.tree(&mut selected).children(|tree| {
+                        directory_item(tree, &directory.root, 0, &query);
+                    });
+                    if selected != before
+                        && let Some(path) = selected
+                    {
+                        if is_markdown_path(&path) {
+                            commands.push(UiCommand::OpenPath(path));
+                        }
+                    }
+                    if directory.truncated {
+                        ui.text("目录内容较多，仅显示前 5000 项").muted().text_sm();
+                    }
+                } else {
+                    self.show_notes(ui, &query);
+                }
+                if close_directory {
+                    self.close_directory();
+                }
+            });
+            let count = self.notes.len();
+            let pinned = self.notes.iter().filter(|note| note.pinned).count();
+            ui.column().w_fill().p(12).gap(6).children(|ui| {
+                ui.button("新建笔记")
+                    .icon(IconName::Plus)
+                    .primary()
+                    .w_fill()
+                    .action(Command::NewNote);
+                ui.text(format!("共 {count} 篇 · 置顶 {pinned} 篇"))
+                    .text_sm()
+                    .muted();
+            });
         });
+    }
 
-        let pinned: Vec<&Note> = visible.iter().filter(|n| n.pinned).copied().collect();
-        let others: Vec<&Note> = visible.iter().filter(|n| !n.pinned).copied().collect();
-
-        let mut groups: Vec<SidebarGroup<SidebarMenuItem>> = Vec::new();
-        if !pinned.is_empty() {
-            groups.push(
-                SidebarGroup::new("置顶").children(
-                    pinned
-                        .iter()
-                        .map(|note| self.note_item(note, cx))
-                        .collect::<Vec<_>>(),
-                ),
-            );
-        }
-        if !others.is_empty() {
-            groups.push(
-                SidebarGroup::new(format!("全部笔记 · {}", others.len())).children(
-                    others
-                        .iter()
-                        .map(|note| self.note_item(note, cx))
-                        .collect::<Vec<_>>(),
-                ),
-            );
-        }
-        if groups.is_empty() {
-            groups.push(
-                SidebarGroup::new("笔记")
-                    .child(SidebarMenuItem::new("没有匹配的笔记").disable(true)),
-            );
-        }
-
-        if let Some(directory) = &self.directory {
-            let mut items = self
-                .directory_item(&directory.root, 0, query, cx)
-                .into_iter()
-                .collect::<Vec<_>>();
-            if directory.truncated {
-                items.push(SidebarMenuItem::new("目录内容较多，仅显示前 5000 项").disable(true));
-            }
-            groups = vec![SidebarGroup::new("目录").children(items)];
-        }
-        if self.directory_loading {
-            groups.insert(
-                0,
-                SidebarGroup::new("目录")
-                    .child(SidebarMenuItem::new("正在读取目录…").disable(true)),
-            );
-        }
-        if let Some(error) = &self.directory_error {
-            groups.insert(
-                0,
-                SidebarGroup::new("目录").child(SidebarMenuItem::new(error.clone()).disable(true)),
-            );
-        }
+    fn show_recent(
+        &mut self,
+        window: Window,
+        ui: &mut Ui<'_>,
+        tx: &Sender<AppEvent>,
+        save_tx: &Option<Sender<SaveRequest>>,
+        query: &str,
+        commands: &mut Vec<UiCommand>,
+    ) {
         let recent = self
             .session
             .recent()
             .iter()
             .filter(|entry| entry.matches(query))
-            .map(|entry| self.recent_item(entry, cx))
+            .cloned()
             .collect::<Vec<_>>();
-        if !recent.is_empty() {
-            groups.insert(0, SidebarGroup::new("最近打开").children(recent));
+        if recent.is_empty() {
+            return;
         }
-
-        let note_count = self.notes.len();
-        let pinned_count = self.notes.iter().filter(|n| n.pinned).count();
-
-        Sidebar::new("notes-sidebar")
-            .collapsible(SidebarCollapsible::None)
-            .w(px(304.))
-            .header(
-                SidebarHeader::new().p_3().child(
-                    v_flex()
-                        .gap_3()
-                        .w_full()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    h_flex()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .size_8()
-                                                .flex_shrink_0()
-                                                .rounded(cx.theme().radius)
-                                                .bg(cx.theme().primary)
-                                                .text_color(cx.theme().primary_foreground)
-                                                .child(IconName::BookOpen),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .child(
-                                                    div()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .child("墨记"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child("本地笔记 · GPUI"),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("theme-toggle")
-                                        .ghost()
-                                        .small()
-                                        .icon(if self.dark {
-                                            IconName::Sun
-                                        } else {
-                                            IconName::Moon
-                                        })
-                                        .tooltip("切换浅色 / 深色主题")
-                                        .on_click(cx.listener(Self::on_theme_click)),
-                                ),
-                        )
-                        .child(Input::new(&self.search).cleanable(true).w_full()),
-                ),
-            )
-            .footer(
-                SidebarFooter::new().p_3().child(
-                    v_flex()
-                        .gap_2()
-                        .w_full()
-                        .child(
-                            Button::new("new-note")
-                                .primary()
-                                .label("新建笔记")
-                                .icon(IconName::Plus)
-                                .w_full()
-                                .on_click(cx.listener(Self::on_new_click)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("共 {note_count} 篇 · 置顶 {pinned_count} 篇")),
-                        ),
-                ),
-            )
-            .children(groups)
+        ui.sidebar_label("最近打开");
+        for entry in recent {
+            ui.key(entry.path.clone(), |ui| {
+                let path = entry.path.clone();
+                let active = match entry.kind {
+                    RecentKind::File => self.current_file_path().as_deref() == Some(path.as_path()),
+                    RecentKind::Directory => self
+                        .directory
+                        .as_ref()
+                        .is_some_and(|directory| directory.root.path == path),
+                };
+                ui.row().w_fill().items_center().children(|ui| {
+                    let mut selected = active.then_some(path.clone());
+                    if ui
+                        .sidebar_item(&mut selected, Some(path.clone()), entry.name())
+                        .icon(match entry.kind {
+                            RecentKind::File => IconName::FileText,
+                            RecentKind::Directory => IconName::Folder,
+                        })
+                        .badge(match entry.kind {
+                            RecentKind::File => "文档",
+                            RecentKind::Directory => "目录",
+                        })
+                        .changed()
+                    {
+                        match entry.kind {
+                            RecentKind::File => commands.push(UiCommand::OpenPath(path.clone())),
+                            RecentKind::Directory => {
+                                let waker = ui.waker();
+                                self.load_directory(window, path.clone(), true, tx, &waker);
+                            }
+                        }
+                    }
+                    if ui
+                        .button("从最近打开中移除")
+                        .icon(IconName::Close)
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .tooltip("关闭并从最近打开中移除")
+                        .clicked()
+                    {
+                        self.session.remove_recent(&path, entry.kind);
+                        match entry.kind {
+                            RecentKind::File if active => self.close_file(save_tx, window),
+                            RecentKind::Directory if active => self.close_directory(),
+                            _ => {}
+                        }
+                    }
+                });
+            });
+        }
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn show_notes(&mut self, ui: &mut Ui<'_>, query: &str) {
+        let mut visible = self
+            .notes
+            .iter()
+            .filter(|note| note.matches(query))
+            .cloned()
+            .collect::<Vec<_>>();
+        sort_notes(&mut visible);
+        let pinned = visible
+            .iter()
+            .filter(|note| note.pinned)
+            .cloned()
+            .collect::<Vec<_>>();
+        let others = visible
+            .iter()
+            .filter(|note| !note.pinned)
+            .cloned()
+            .collect::<Vec<_>>();
+        if !pinned.is_empty() {
+            ui.sidebar_label("置顶");
+            for note in pinned {
+                self.note_item(ui, &note);
+            }
+        }
+        if !others.is_empty() {
+            ui.sidebar_label(format!("全部笔记 · {}", others.len()));
+            for note in others {
+                self.note_item(ui, &note);
+            }
+        }
+        if visible.is_empty() {
+            ui.text("没有匹配的笔记").muted().text_sm();
+        }
+    }
+
+    fn note_item(&mut self, ui: &mut Ui<'_>, note: &Note) {
+        let id = note.id;
+        ui.key(id, |ui| {
+            if ui
+                .sidebar_item(&mut self.selected_id, Some(id), note.display_title())
+                .icon(if note.pinned {
+                    IconName::Star
+                } else {
+                    IconName::FileText
+                })
+                .badge(note.updated_label())
+                .changed()
+            {
+                self.select_note(id);
+            }
+        });
+    }
+
+    fn show_toolbar(
+        &mut self,
+        window: Window,
+        ui: &mut Ui<'_>,
+        save_tx: &Option<Sender<SaveRequest>>,
+    ) {
         let selected = self.selected_note().cloned();
         let has_note = selected.is_some();
-        let pinned = selected.as_ref().map(|n| n.pinned).unwrap_or(false);
-        let updated = selected
-            .as_ref()
-            .map(|n| n.updated_label())
-            .unwrap_or_default();
-        let status_text = format!("● {}", self.save_status.label());
-        let status_color = match self.save_status {
-            SaveStatus::Saved => cx.theme().green,
-            SaveStatus::Saving | SaveStatus::Error => cx.theme().muted_foreground,
-        };
-
-        h_flex()
-            .h(px(56.))
-            .flex_shrink_0()
-            .px_4()
-            .gap_2()
+        let border = ui.theme().border;
+        ui.row()
+            .w_fill()
+            .h(56)
+            .px(12)
+            .gap(8)
             .items_center()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .when(self.preview, |this| {
-                        this.child(
-                            Input::new(&self.title)
-                                .appearance(false)
-                                .bordered(false)
-                                .focus_bordered(false)
-                                .text_lg()
-                                .disabled(!has_note),
-                        )
-                    })
-                    .when(!self.preview, |this| {
-                        this.child(
-                            div().text_lg().child(
-                                selected
-                                    .as_ref()
-                                    .map(|note| note.display_title())
-                                    .unwrap_or_default(),
-                            ),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(status_color)
-                    .flex_shrink_0()
-                    .child(status_text),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .flex_shrink_0()
-                    .child(updated),
-            )
-            .child(
-                Button::new("pin-note")
+            .border(1, border)
+            .children(|ui| {
+                if self.preview_mode && has_note {
+                    let response = {
+                        let note = self.selected_note_mut().expect("selected note");
+                        ui.text_input(&mut note.title)
+                            .placeholder("未命名笔记")
+                            .unframed()
+                            .large()
+                            .response()
+                    };
+                    if response.changed() {
+                        self.mark_dirty();
+                    }
+                    if std::mem::take(&mut self.focus_title) {
+                        ui.focus(&response);
+                    }
+                } else {
+                    ui.text(
+                        selected
+                            .as_ref()
+                            .map(|note| note.display_title())
+                            .unwrap_or_default(),
+                    )
+                    .text_size(18)
+                    .font_bold()
+                    .truncate();
+                }
+                ui.spacer();
+                ui.badge(self.save_status.label())
+                    .tone(match self.save_status {
+                        SaveStatus::Saved => Tone::Success,
+                        SaveStatus::Saving => Tone::Neutral,
+                        SaveStatus::Error => Tone::Danger,
+                    });
+                if let Some(updated) = selected.as_ref().map(|note| note.updated_label()) {
+                    ui.text(updated).text_sm().muted();
+                }
+                ui.button("刷新")
+                    .icon(IconName::Refresh)
                     .ghost()
                     .small()
+                    .action(Command::Refresh)
+                    .loading(self.directory_loading || self.file_loading)
+                    .disabled(
+                        (self.current_file_path().is_none() && self.directory.is_none())
+                            || self.directory_loading
+                            || self.file_loading,
+                    );
+                if ui
+                    .button("置顶 / 取消置顶")
                     .icon(IconName::Star)
-                    .tooltip("置顶 / 取消置顶")
-                    .selected(pinned)
-                    .disabled(!has_note)
-                    .on_click(cx.listener(Self::on_pin_click)),
-            )
-            .child(
-                Button::new("toggle-preview")
                     .ghost()
                     .small()
-                    .icon(if self.preview {
+                    .icon_only()
+                    .tooltip("置顶 / 取消置顶")
+                    .disabled(!has_note)
+                    .clicked()
+                {
+                    self.toggle_pin();
+                }
+                ui.button("切换阅读 / 预览模式")
+                    .icon(if self.preview_mode {
                         IconName::EyeOff
                     } else {
                         IconName::Eye
                     })
-                    .tooltip("切换阅读 / 预览模式 (Ctrl/Cmd + E)")
-                    .selected(self.preview)
-                    .disabled(!has_note)
-                    .on_click(cx.listener(Self::on_preview_click)),
-            )
-            .when(
-                self.external_file
-                    .as_ref()
-                    .is_some_and(|file| self.selected_id == Some(file.note_id)),
-                |this| {
-                    this.child(
-                        Button::new("close-file")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Close)
-                            .tooltip("关闭文件（不删除原文件）")
-                            .accessibility_label("关闭当前文件")
-                            .on_click(cx.listener(Self::on_close_file_click)),
-                    )
-                },
-            )
-            .child(
-                Button::new("delete-note")
                     .ghost()
                     .small()
+                    .icon_only()
+                    .tooltip("切换阅读 / 预览模式 (Ctrl/Cmd + E)")
+                    .disabled(!has_note)
+                    .action(Command::TogglePreview);
+                if self.current_file_path().is_some()
+                    && ui
+                        .button("关闭当前文件")
+                        .icon(IconName::Close)
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .tooltip("关闭文件（不删除原文件）")
+                        .clicked()
+                {
+                    self.close_file(save_tx, window);
+                }
+                if ui
+                    .button("删除笔记")
+                    .icon(IconName::Trash)
+                    .ghost()
                     .danger()
-                    .icon(IconName::Delete)
+                    .small()
+                    .icon_only()
                     .tooltip("删除笔记")
                     .disabled(!has_note)
-                    .on_click(cx.listener(Self::on_delete_click)),
-            )
+                    .clicked()
+                {
+                    self.confirm_delete = self.selected_id;
+                    ui.open_dialog("delete-note");
+                }
+            });
     }
 
-    fn render_empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
-        v_flex()
-            .flex_1()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .child(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(IconName::FileText),
-            )
-            .child(div().font_weight(FontWeight::MEDIUM).child("还没有笔记"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("点击左下角「新建笔记」，或按 Ctrl/Cmd + N 开始"),
-            )
-            .into_any_element()
-    }
-
-    fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn show_content(
+        &mut self,
+        window: Window,
+        ui: &mut Ui<'_>,
+        dark: bool,
+        preview_tx: &Sender<PreviewEvent>,
+        save_tx: &Option<Sender<SaveRequest>>,
+        commands: &mut Vec<UiCommand>,
+    ) {
         if self.selected_id.is_none() {
-            return self.render_empty_state(cx);
-        }
-        if self.resizing {
-            return v_flex()
-                .flex_1()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("缩放结束后恢复内容"),
-                )
-                .into_any_element();
+            ui.empty("还没有笔记")
+                .icon(IconName::FileText)
+                .description("点击左下角「新建笔记」，或按 Ctrl/Cmd + N 开始")
+                .children(|ui| {
+                    ui.button("新建笔记").action(Command::NewNote).primary();
+                });
+            return;
         }
         let note_path = self.current_file_path();
-        if !self.preview {
-            return div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .overflow_hidden()
-                .child(
-                    TextView::new(&self.preview_state)
-                        .selectable(true)
-                        .scrollable(true)
-                        .image_source({
-                            let note_path = note_path.clone();
-                            move |uri| {
-                                crate::clipboard::resolve_image_source(uri, note_path.as_deref())
-                            }
-                        })
-                        .plugin(self.latex_block.clone())
-                        .plugin(self.latex_inline.clone())
-                        .plugin(self.mermaid.clone())
-                        .size_full()
-                        .p_5(),
-                )
-                .into_any_element();
+        if !self.preview_mode {
+            if let Some(link) =
+                self.show_preview(window, ui, note_path.as_deref(), dark, preview_tx)
+            {
+                self.open_link(link, note_path.as_deref(), commands);
+            }
+            return;
         }
 
-        let weak = cx.entity().downgrade();
-        let editor = self.editor.clone();
-        let copy_note_path = note_path.clone();
-        h_flex()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .capture_action(move |_: &CopyAction, _window, cx| {
-                        let selected = editor.read(cx).selected_value();
-                        if let Some(image) = crate::clipboard::markdown_image(
-                            selected.as_ref(),
-                            copy_note_path.as_deref(),
-                        ) {
-                            cx.write_to_clipboard(ClipboardItem::new_image(&image));
-                            cx.stop_propagation();
-                        }
-                    })
-                    .child(
-                        Textarea::new(&self.editor)
-                            .bordered(false)
-                            .appearance(false)
-                            .h_full()
-                            .w_full()
-                            .on_paste(move |item, window, cx| {
-                                let images = crate::clipboard::images(item);
-                                if images.is_empty() {
-                                    return false;
-                                }
-                                weak.update(cx, |this, cx| this.paste_images(images, window, cx))
-                                    .is_ok()
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(1.))
-                    .h_full()
-                    .flex_shrink_0()
-                    .bg(cx.theme().border),
-            )
-            .child(
-                div().flex_1().min_w_0().h_full().overflow_hidden().child(
-                    TextView::new(&self.preview_state)
-                        .selectable(true)
-                        .scrollable(true)
-                        .image_source(move |uri| {
-                            crate::clipboard::resolve_image_source(uri, note_path.as_deref())
-                        })
-                        .plugin(self.latex_block.clone())
-                        .plugin(self.latex_inline.clone())
-                        .plugin(self.mermaid.clone())
-                        .size_full()
-                        .p_5(),
-                ),
-            )
-            .into_any_element()
+        let rows = ((ui.window_size().1 - 190.0) / 22.0).clamp(8.0, 200.0) as u32;
+        let mut editor_width = self.editor_width;
+        let mut editor_response = None;
+        let mut clicked_link = None;
+        ui.resizable(&mut editor_width)
+            .min(280)
+            .max(1000)
+            .first(|ui| {
+                ui.column().fill().p(14).children(|ui| {
+                    let response = {
+                        let note = self.selected_note_mut().expect("selected note");
+                        ui.text_input(&mut note.content)
+                            .placeholder("开始写作…支持 Markdown 语法")
+                            .multiline(rows)
+                            .unframed()
+                            .response()
+                    };
+                    if response.changed() {
+                        self.mark_dirty();
+                    }
+                    if std::mem::take(&mut self.focus_editor) {
+                        ui.focus(&response);
+                    }
+                    self.handle_editor_clipboard(ui, &response);
+                    editor_response = Some(response);
+                });
+            })
+            .second(|ui| {
+                clicked_link =
+                    self.show_preview(window, ui, note_path.as_deref(), dark, preview_tx);
+            });
+        self.editor_width = editor_width;
+        let _ = editor_response;
+        let _ = save_tx;
+        if let Some(link) = clicked_link {
+            self.open_link(link, note_path.as_deref(), commands);
+        }
     }
 
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pinned_count = self.notes.iter().filter(|n| n.pinned).count();
-        StatusBar::new()
-            .flex_shrink_0()
-            .left(div().child(format!(
-                "共 {} 篇笔记 · 置顶 {} 篇",
-                self.notes.len(),
-                pinned_count
-            )))
-            .left(
-                div()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if self.preview {
-                        "预览模式"
-                    } else {
-                        "阅读模式"
-                    }),
-            )
-            .right(
-                div().text_color(cx.theme().muted_foreground).child(
-                    "Ctrl/Cmd+O 打开目录 · Ctrl/Cmd+N 新建 · Ctrl/Cmd+F 搜索 · Ctrl/Cmd+S 保存 · Ctrl/Cmd+E 切换模式",
-                ),
-            )
+    fn show_preview(
+        &mut self,
+        window: Window,
+        ui: &mut Ui<'_>,
+        note_path: Option<&Path>,
+        dark: bool,
+        preview_tx: &Sender<PreviewEvent>,
+    ) -> Option<String> {
+        let width = ui.window_size().0;
+        let max_width = if self.preview_mode {
+            (width - self.sidebar_width - self.editor_width - 90.0).max(160.0)
+        } else {
+            (width - self.sidebar_width - 90.0).max(240.0)
+        };
+        let mut clicked = None;
+        ui.scroll().fill().p(20).children(|ui| {
+            clicked = self
+                .preview
+                .show(ui, window, note_path, dark, max_width, preview_tx);
+        });
+        clicked
+    }
+
+    fn handle_editor_clipboard(&mut self, ui: &mut Ui<'_>, response: &Response) {
+        if response.pasted()
+            && let Some(image) = ui.clipboard_image()
+        {
+            match crate::clipboard::save_pasted_image(&image, self.current_file_path().as_deref()) {
+                Ok(destination) => {
+                    let markdown = format!("![图片](<{destination}>)");
+                    let range = ui
+                        .text_selection(response)
+                        .map(|selection| selection.range())
+                        .unwrap_or_else(|| {
+                            let len = self
+                                .selected_note()
+                                .map(|note| note.content.len())
+                                .unwrap_or(0);
+                            len..len
+                        });
+                    ui.replace_text(response, range, &markdown);
+                    self.mark_dirty();
+                }
+                Err(error) => self.directory_error = Some(format!("保存粘贴图片失败：{error}")),
+            }
+        }
+        if ui.key_pressed_on(response, Key::Copy)
+            && let Some(selection) = ui.text_selection(response)
+        {
+            let range = selection.range();
+            if range.start < range.end {
+                let selected = self
+                    .selected_note()
+                    .and_then(|note| note.content.get(range));
+                if let Some(image) = selected.and_then(|text| {
+                    crate::clipboard::markdown_image(text, self.current_file_path().as_deref())
+                }) {
+                    ui.copy_image(image);
+                }
+            }
+        }
+    }
+
+    fn open_link(&mut self, link: String, note_path: Option<&Path>, commands: &mut Vec<UiCommand>) {
+        if link.starts_with("http://") || link.starts_with("https://") {
+            if let Err(error) = open_external(&link) {
+                self.directory_error = Some(format!("打开链接失败：{error}"));
+            }
+            return;
+        }
+        let path = PathBuf::from(link.strip_prefix("file://").unwrap_or(&link));
+        let path = if path.is_absolute() {
+            path
+        } else if let Some(parent) = note_path.and_then(Path::parent) {
+            parent.join(path)
+        } else {
+            path
+        };
+        if is_markdown_path(&path) {
+            commands.push(UiCommand::OpenPath(path));
+        } else if let Err(error) = open_external(&path.to_string_lossy()) {
+            self.directory_error = Some(format!("打开链接失败：{error}"));
+        }
+    }
+
+    fn show_status_bar(&self, ui: &mut Ui<'_>) {
+        let border = ui.theme().border;
+        let pinned = self.notes.iter().filter(|note| note.pinned).count();
+        ui.row().w_fill().px(12).py(5).gap(16).border(1, border).children(|ui| {
+            ui.text(format!("共 {} 篇笔记 · 置顶 {} 篇", self.notes.len(), pinned)).text_sm().muted();
+            ui.text(if self.preview_mode { "预览模式" } else { "阅读模式" }).text_sm().muted();
+            ui.spacer();
+            ui.text("Ctrl/Cmd+Shift+O 打开文件 · Ctrl/Cmd+O 打开目录 · Ctrl/Cmd+N 新建 · Ctrl/Cmd+F 搜索 · Ctrl/Cmd+S 保存 · Ctrl/Cmd+E 切换模式").text_sm().muted().truncate();
+        });
     }
 }
 
-impl Render for NotesApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.search.read(cx).value().to_lowercase();
-
-        v_flex()
-            .id("notes-app")
-            .size_full()
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::on_new_note))
-            .on_action(cx.listener(Self::on_open_directory_action))
-            .on_action(cx.listener(Self::on_focus_search))
-            .on_action(cx.listener(Self::on_save_now))
-            .on_action(cx.listener(Self::on_toggle_preview))
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .when(!cfg!(target_os = "macos"), |this| {
-                this.child(
-                    h_flex()
-                        .h(px(34.))
-                        .flex_shrink_0()
-                        .px_2()
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().title_bar)
-                        .child(self.app_menu_bar.clone()),
-                )
-            })
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(self.render_sidebar(&query, cx))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.render_toolbar(cx))
-                            .child(self.render_content(cx))
-                            .child(self.render_status_bar(cx)),
-                    ),
-            )
+fn directory_item(
+    tree: &mut TreeUi<'_, '_, PathBuf>,
+    node: &DirectoryNode,
+    depth: usize,
+    query: &str,
+) {
+    if !node.matches(query) {
+        return;
     }
+    let icon = if node.is_dir {
+        if depth == 0 {
+            IconName::FolderOpen
+        } else {
+            IconName::Folder
+        }
+    } else if node.is_markdown_file() {
+        file_icon(node)
+    } else {
+        IconName::File
+    };
+    if node.is_dir {
+        tree.item(node.path.clone(), &node.name)
+            .icon(icon)
+            .default_open(depth == 0)
+            .children(|tree| {
+                for child in &node.children {
+                    directory_item(tree, child, depth + 1, query);
+                }
+            });
+    } else {
+        tree.item(node.path.clone(), &node.name).icon(icon).show();
+    }
+}
+
+fn file_icon(node: &DirectoryNode) -> IconName {
+    let extension = node
+        .path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "md" | "markdown" | "mdown" | "mkd" | "txt" | "text" | "log" | "pdf" | "doc" | "docx"
+        | "rtf" | "odt" => IconName::FileText,
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico" | "avif" => {
+            IconName::FileImage
+        }
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "json" | "toml" | "yaml" | "yml" | "xml" | "html"
+        | "css" | "py" | "java" | "c" | "h" | "cpp" | "go" | "rb" | "php" | "swift" | "sh"
+        | "sql" => IconName::FileCode,
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" => IconName::FileArchive,
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" => IconName::Music,
+        "mp4" | "mov" | "mkv" | "avi" | "webm" => IconName::FileVideo,
+        "db" | "sqlite" | "sqlite3" => IconName::Database,
+        "ttf" | "otf" | "woff" | "woff2" => IconName::Type,
+        _ => IconName::File,
+    }
+}
+
+fn sort_notes(notes: &mut [Note]) {
+    notes.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then(b.updated_at.cmp(&a.updated_at))
+    });
+}
+
+fn is_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "md" | "markdown" | "mdown" | "mkd"
+            )
+        })
+}
+
+fn open_external(target: &str) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("cmd");
+        command.arg("/C").arg("start").arg("");
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = std::process::Command::new("xdg-open");
+    command.arg(target).spawn()?;
+    Ok(())
+}
+
+fn dark_icon(ui: &Ui<'_>) -> bool {
+    ui.theme().is_dark()
 }

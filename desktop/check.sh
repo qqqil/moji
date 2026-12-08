@@ -9,7 +9,7 @@ cd "$(dirname "$0")"
 ROOT="$(cd .. && pwd)"
 
 export CARGO_HOME="${CARGO_HOME:-$ROOT/.cache/cargo-home}"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.cache/gpui-target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.cache/cpui-target}"
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 
 offline=()

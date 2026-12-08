@@ -1,167 +1,16 @@
 use std::{
-    collections::HashMap,
     fs,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
 };
 
-use gpui_kit::component::text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin};
-use gpui_kit::component::{ActiveTheme as _, text::markdown_ast, v_flex};
-use gpui_kit::*;
+use cpui::Bitmap;
 
 const MERMAID_JS: &[u8] = include_bytes!("../assets/mermaid.min.js");
 const MAX_IMAGE_DIMENSION: f64 = 4096.0;
 
-#[derive(Clone, Hash, PartialEq, Eq)]
-struct DiagramKey {
-    source: String,
-    dark: bool,
-}
-
-#[derive(Clone)]
-enum DiagramState {
-    Pending,
-    Ready(PathBuf),
-    Failed(String),
-}
-
-#[derive(Default)]
-struct DiagramCache {
-    entries: HashMap<DiagramKey, DiagramState>,
-}
-
-#[derive(Clone)]
-pub struct MermaidPlugin {
-    cache: Arc<Mutex<DiagramCache>>,
-    view: WeakEntity<gpui_kit::component::text::TextViewState>,
-}
-
-impl MermaidPlugin {
-    pub fn new(view: &Entity<gpui_kit::component::text::TextViewState>) -> Self {
-        Self {
-            cache: Arc::default(),
-            view: view.downgrade(),
-        }
-    }
-}
-
-impl MarkdownPlugin for MermaidPlugin {
-    fn is_block(&self) -> bool {
-        true
-    }
-
-    fn name(&self) -> &str {
-        "mermaid"
-    }
-
-    fn parse(
-        &self,
-        node: &markdown_ast::Node,
-        cx: &MarkdownParseContext<'_>,
-    ) -> Option<MarkdownNode> {
-        let markdown_ast::Node::Code(code) = node else {
-            return None;
-        };
-        if !code
-            .lang
-            .as_deref()
-            .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
-        {
-            return None;
-        }
-        Some(
-            MarkdownNode::new("mermaid", ())
-                .text(code.value.clone())
-                .markdown(
-                    cx.node_source(node)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| code.value.clone()),
-                )
-                .accessibility_label("Mermaid 图表"),
-        )
-    }
-
-    fn render(&self, node: &MarkdownNode, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let source = node.as_text().to_string();
-        let key = DiagramKey {
-            source,
-            dark: cx.theme().is_dark(),
-        };
-        let state = self.cache.lock().unwrap().entries.get(&key).cloned();
-
-        match state {
-            Some(DiagramState::Ready(path)) => img(path)
-                .object_fit(ObjectFit::Contain)
-                .max_w(relative(1.))
-                .into_any_element(),
-            Some(DiagramState::Failed(error)) => v_flex()
-                .gap_2()
-                .child(
-                    div()
-                        .text_color(cx.theme().danger)
-                        .child(format!("Mermaid 渲染失败：{error}")),
-                )
-                .child(node.as_text().to_string())
-                .into_any_element(),
-            Some(DiagramState::Pending) => render_pending(cx),
-            None => {
-                let mut cache = self.cache.lock().unwrap();
-                if cache.entries.len() >= 64
-                    && let Some(oldest) = cache.entries.keys().next().cloned()
-                {
-                    cache.entries.remove(&oldest);
-                }
-                cache.entries.insert(key.clone(), DiagramState::Pending);
-                drop(cache);
-                let cache = Arc::downgrade(&self.cache);
-                let view = self.view.clone();
-                cx.defer(move |cx| {
-                    if view.upgrade().is_none() {
-                        return;
-                    }
-                    let source = key.source.clone();
-                    let dark = key.dark;
-                    let task = cx.background_executor().spawn(async move {
-                        render_diagram(&source, dark).map_err(|error| error.to_string())
-                    });
-                    cx.spawn(async move |cx| {
-                        let result = task.await;
-                        let Some(cache) = cache.upgrade() else {
-                            return;
-                        };
-                        let mut cache = cache.lock().unwrap();
-                        if !cache.entries.contains_key(&key) {
-                            return;
-                        }
-                        cache.entries.insert(
-                            key,
-                            match result {
-                                Ok(path) => DiagramState::Ready(path),
-                                Err(error) => DiagramState::Failed(error),
-                            },
-                        );
-                        drop(cache);
-                        let _ = view.update(cx, |view, cx| view.invalidate_inline_layout(cx));
-                    })
-                    .detach();
-                });
-                render_pending(cx)
-            }
-        }
-    }
-}
-
-fn render_pending(cx: &App) -> AnyElement {
-    div()
-        .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child("正在渲染 Mermaid 图表…")
-        .into_any_element()
-}
-
-fn render_diagram(source: &str, dark: bool) -> Result<PathBuf, String> {
+pub fn render_diagram(source: &str, dark: bool) -> Result<Bitmap, String> {
     let job_dir = std::env::temp_dir().join(format!("moji-mermaid-{}", std::process::id()));
     fs::create_dir_all(&job_dir).map_err(|error| error.to_string())?;
 
@@ -203,13 +52,16 @@ fn render_diagram(source: &str, dark: bool) -> Result<PathBuf, String> {
         display_width as u32,
         display_height as u32,
     )?;
+    let bytes = fs::read(&png_path).map_err(|error| error.to_string())?;
+    let bitmap = Bitmap::from_png(&bytes).map_err(|error| error.to_string());
 
     let _ = fs::remove_file(script_path);
     let _ = fs::remove_file(html_path);
     let _ = fs::remove_file(dump_path);
     let _ = fs::remove_file(svg_path);
+    let _ = fs::remove_file(png_path);
     let _ = fs::remove_dir_all(profile_path);
-    Ok(png_path)
+    bitmap
 }
 
 fn render_html(source: &str, dark: bool, script_name: &str) -> String {

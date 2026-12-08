@@ -75,6 +75,7 @@ export default function App() {
   const handleSelect = async (id: string) => {
     await selectNote(id);
     setSidebarOpen(false);
+    setViewMode(window.innerWidth < 800 ? 'preview' : 'split');
   };
 
   const handleImport = async (file: File) => {
