@@ -248,6 +248,16 @@ impl MojiApp {
             }
             return;
         }
+        if let Some(window) = app.windows().first().copied() {
+            app.focus_window(window);
+            let waker = app.waker();
+            let tx = self.tx.clone();
+            let save_tx = self.save_tx.clone();
+            if let Some(state) = self.states.get_mut(&window) {
+                state.switch_file(window, path, &tx, &waker, &save_tx);
+            }
+            return;
+        }
         match crate::model::open_markdown(path) {
             Ok(file) => {
                 let (window, state, options) = self.new_document(file);
@@ -279,25 +289,26 @@ impl MojiApp {
             .find_file(&path)
             .filter(|window| ui.is_window_open(*window))
         {
-            ui.open_window(window, crate::windows::options("墨记"));
+            if window != from {
+                ui.open_window(window, crate::windows::options("墨记"));
+            }
             let waker = ui.waker();
+            let tx = self.tx.clone();
+            let save_tx = self.save_tx.clone();
             if let Some(state) = self.states.get_mut(&window) {
-                state.reload_file(window, path, &self.tx, &waker);
+                if window == from {
+                    state.switch_file(window, path, &tx, &waker, &save_tx);
+                } else {
+                    state.reload_file(window, path, &tx, &waker);
+                }
             }
             return;
         }
-        match crate::model::open_markdown(path) {
-            Ok(file) => {
-                let (window, state, options) = self.new_document(file);
-                self.states.insert(window, state);
-                ui.open_window(window, options);
-            }
-            Err(error) => {
-                if let Some(state) = self.states.get_mut(&from) {
-                    state.directory_error =
-                        Some(format!("打开文件失败 {}：{error}", display_path.display()));
-                }
-            }
+        let waker = ui.waker();
+        let tx = self.tx.clone();
+        let save_tx = self.save_tx.clone();
+        if let Some(state) = self.states.get_mut(&from) {
+            state.switch_file(from, path, &tx, &waker, &save_tx);
         }
     }
 
@@ -524,6 +535,23 @@ impl WindowState {
         self.preview_due = Some(Instant::now());
         self.directory_error = None;
         self.save_status = SaveStatus::Saved;
+    }
+
+    fn switch_file(
+        &mut self,
+        window: Window,
+        path: PathBuf,
+        tx: &Sender<AppEvent>,
+        waker: &Waker,
+        save_tx: &Option<Sender<SaveRequest>>,
+    ) {
+        if self.external_file.is_some() && self.save_status != SaveStatus::Saved {
+            self.persist_sync(save_tx, window);
+            if self.save_status == SaveStatus::Error {
+                return;
+            }
+        }
+        self.reload_file(window, path, tx, waker);
     }
 
     fn reload_file(&mut self, window: Window, path: PathBuf, tx: &Sender<AppEvent>, waker: &Waker) {
@@ -829,7 +857,6 @@ impl WindowState {
         let mut sidebar_width = self.sidebar_width;
         ui.resizable(&mut sidebar_width)
             .min(230)
-            .max(430)
             .first(|ui| {
                 self.show_sidebar(window, ui, tx, save_tx, &mut commands);
             })
@@ -1422,13 +1449,36 @@ impl WindowState {
 
     fn show_status_bar(&self, ui: &mut Ui<'_>) {
         let border = ui.theme().border;
-        let pinned = self.notes.iter().filter(|note| note.pinned).count();
+        let file_path = self.current_file_path();
+        let path = file_path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "未关联文件".to_string());
+        let mut copy_path = None;
         ui.row().w_fill().px(12).py(5).gap(16).border(1, border).children(|ui| {
-            ui.text(format!("共 {} 篇笔记 · 置顶 {} 篇", self.notes.len(), pinned)).text_sm().muted();
-            ui.text(if self.preview_mode { "预览模式" } else { "阅读模式" }).text_sm().muted();
-            ui.spacer();
-            ui.text("Ctrl/Cmd+Shift+O 打开文件 · Ctrl/Cmd+O 打开目录 · Ctrl/Cmd+N 新建 · Ctrl/Cmd+F 搜索 · Ctrl/Cmd+S 保存 · Ctrl/Cmd+E 切换模式").text_sm().muted().truncate();
+            if let Some(path) = &file_path {
+                let clicked = ui
+                    .rich_text::<()>(|t| {
+                        t.text("路径：");
+                        t.link(path.display().to_string(), ());
+                    })
+                    .text_sm()
+                    .muted()
+                    .w_fill()
+                    .truncate()
+                    .clicked_key()
+                    .is_some();
+                if clicked {
+                    copy_path = Some(path.clone());
+                }
+            } else {
+                ui.text(format!("路径：{path}")).text_sm().muted().w_fill().truncate();
+            }
+            ui.text("编码：UTF-8").text_sm().muted();
         });
+        if let Some(path) = copy_path {
+            ui.copy_text(path.display());
+        }
     }
 }
 
