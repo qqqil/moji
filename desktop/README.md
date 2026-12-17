@@ -1,8 +1,8 @@
 # 墨记 · 桌面版（CPUI）
 
-「墨记」桌面笔记应用使用 Rust 和 [CPUI](https://cpui.io) 构建。窗口、文本、图片和控件全部由 CPU 原生渲染，不依赖浏览器或 GPU；Mermaid 和 LaTeX 仅复用仓库原有的本机 Chrome/MathJax 渲染资产。
+「墨记」桌面笔记应用使用 Rust 和 [CPUI](https://cpui.io) 构建。窗口、文本、图片和控件全部由 CPU 原生渲染，不依赖浏览器或 GPU；Mermaid 和 LaTeX 使用内置脚本并由本机 Chrome/Chromium 辅助渲染。
 
-普通笔记当前保存在进程内存中（`InMemoryRepo`），通过文件管理器或命令行打开的 Markdown 文件会写回原文件。界面不依赖 Web 前端或 Express 服务，单实例接管只使用本机回环地址。
+普通笔记当前保存在进程内存中（`InMemoryRepo`），通过文件管理器或命令行打开的 Markdown 文件会写回原文件。单实例接管只使用本机回环地址。
 
 ## 代码结构
 
@@ -13,7 +13,7 @@
 - `src/clipboard.rs`：图片解码、图片剪贴板和本地图片保存
 - `src/latex.rs`：MathJax 调用、SVG 栅格化
 - `src/mermaid.rs`：Mermaid 后台渲染和 PNG 解码
-- `src/model.rs`：`Note`、`NotesRepo`、`InMemoryRepo` 和 REST 契约说明
+- `src/model.rs`：`Note`、`NotesRepo` 和 `InMemoryRepo`
 - `src/directory.rs` / `session.rs` / `instance.rs`：目录扫描、会话恢复和单实例协议
 
 ## 构建与运行
@@ -83,24 +83,13 @@ Markdown 使用 `pulldown-cmark`，代码高亮使用 `syntect`，SVG 使用 `re
 | `Ctrl/Cmd + S` | `SaveNow` | 立即保存 |
 | `Ctrl/Cmd + E` | `TogglePreview` | 切换阅读 / 编辑预览 |
 
-## 数据层与真实后端
+## 数据层
 
-`src/model.rs` 中的 `NotesRepo` 隔离了 UI 和存储实现。当前 `InMemoryRepo` 用于演示，退出进程后普通笔记丢失；外部 Markdown 文件不受影响。
-
-真实 Web 契约记录在 `model.rs` 末尾：
-
-- `GET /api/notes` → `{ notes, total }`
-- `POST /api/notes` → `201 { note }`
-- `GET /api/notes/:id` → `{ note }`
-- `PATCH /api/notes/:id` → `{ note }`
-- `DELETE /api/notes/:id` → `204`
-- `Note.id` 是 UUID 字符串，`updatedAt` 是 ISO-8601 UTC 字符串，鉴权使用 `Authorization: Bearer $NOTES_API_TOKEN`
-
-接入 REST 时需要同步调整当前骨架的 `u64` ID、秒级时间戳和响应信封。后台请求可在线程中执行，再通过通道和 CPUI `Waker` 更新 UI。
+`src/model.rs` 中的 `NotesRepo` 隔离了 UI 和存储实现。当前 `InMemoryRepo` 用于演示，退出进程后普通笔记丢失；外部 Markdown 文件不受影响。后续接入本地持久化时实现 `NotesRepo` 即可替换，UI 层无需改动。
 
 ## 已知限制
 
-1. 普通笔记尚未接入 REST 或 SQLite，重启后丢失。
+1. 普通笔记尚未接入本地持久化，重启后丢失。
 2. 外部文件仅支持 UTF-8 文本；保存失败会在侧栏显示错误。
 3. 在线 `http(s)` 图片不会下载；本地图片和 data URL 可显示。
 4. LaTeX 使用 MathJax 常见语法，不等同于完整 TeX Live；公式以位图块显示，复杂行内公式不参与浏览器式文字流基线排版。

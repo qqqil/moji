@@ -1,11 +1,5 @@
-node_modules/
-dist/
-dist-server/
-.env
-data/*.db
-data/*.db-*
-*.log
 .DS_Store
+*.log
 
 # Rust desktop scaffold build cache (CARGO_HOME / target)
 .cache/

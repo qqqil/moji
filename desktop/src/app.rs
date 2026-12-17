@@ -1219,7 +1219,8 @@ impl WindowState {
                     )
                     .text_size(18)
                     .font_bold()
-                    .truncate();
+                    .truncate()
+                    .selectable();
                 }
                 ui.spacer();
                 ui.badge(self.save_status.label())
@@ -1466,6 +1467,7 @@ impl WindowState {
                     .muted()
                     .w_fill()
                     .truncate()
+                    .selectable()
                     .clicked_key()
                     .is_some();
                 if clicked {

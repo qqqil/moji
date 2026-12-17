@@ -9,7 +9,7 @@ CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.cache/cpui-target}"
 "$SCRIPT_DIR/build.sh" --release
 
 install -Dm755 "$CARGO_TARGET_DIR/release/notes-desktop" "$PREFIX/bin/notes-desktop"
-install -Dm644 "$ROOT/public/favicon.svg" \
+install -Dm644 "$SCRIPT_DIR/assets/moji.svg" \
   "$PREFIX/share/icons/hicolor/scalable/apps/moji.svg"
 install -Dm644 "$SCRIPT_DIR/assets/mermaid.LICENSE" \
   "$PREFIX/share/licenses/moji/mermaid.LICENSE"

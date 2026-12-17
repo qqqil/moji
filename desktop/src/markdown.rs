@@ -8,8 +8,8 @@ use std::{
     },
 };
 
-use cpui::{Bitmap, Color, Ui, Waker, Window};
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use cpui::{Align, Bitmap, Color, Ui, Waker, Window};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
 
 use crate::{clipboard, latex, mermaid};
@@ -30,9 +30,11 @@ enum Block {
     Quote(Vec<Block>),
     List {
         ordered: bool,
+        start: u64,
         items: Vec<Vec<Block>>,
     },
     Table {
+        alignments: Vec<Alignment>,
         head: Vec<Vec<Inline>>,
         rows: Vec<Vec<Vec<Inline>>>,
     },
@@ -64,7 +66,7 @@ enum Inline {
     Break,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Style {
     bold: bool,
     italic: bool,
@@ -235,7 +237,15 @@ impl Preview {
                                 merge_click(
                                     &mut clicked,
                                     self.show_inlines(
-                                        ui, window, inlines, note_path, dark, max_width, tx, waker,
+                                        ui,
+                                        window,
+                                        inlines,
+                                        note_path,
+                                        dark,
+                                        max_width,
+                                        tx,
+                                        waker,
+                                        None,
                                     ),
                                 );
                             });
@@ -249,7 +259,15 @@ impl Preview {
                         merge_click(
                             &mut clicked,
                             self.show_inlines(
-                                ui, window, inlines, note_path, dark, max_width, tx, waker,
+                                ui,
+                                window,
+                                inlines,
+                                note_path,
+                                dark,
+                                max_width,
+                                tx,
+                                waker,
+                                None,
                             ),
                         );
                     });
@@ -283,7 +301,7 @@ impl Preview {
                         });
                     });
                 }
-                Block::List { ordered, items } => {
+                Block::List { ordered, start, items } => {
                     ui.column().w_fill().gap(2).children(|ui| {
                         for (index, item) in items.iter().enumerate() {
                             let task = item.first().and_then(|block| match block {
@@ -298,13 +316,13 @@ impl Preview {
                             let marker = if task.is_some() {
                                 String::new()
                             } else if *ordered {
-                                format!("{}.", index + 1)
+                                format!("{}.", start + index as u64)
                             } else {
                                 "•".to_string()
                             };
-                            ui.row().w_fill().gap(8).children(|ui| {
+                            ui.row().w_fill().items_start().gap(8).children(|ui| {
                                 ui.column().w(22).children(|ui| {
-                                    ui.text(marker).muted();
+                                    ui.text(marker).muted().selectable();
                                 });
                                 ui.column().w_fill().children(|ui| {
                                     merge_click(
@@ -325,18 +343,31 @@ impl Preview {
                         }
                     });
                 }
-                Block::Table { head, rows } => {
+                Block::Table {
+                    alignments,
+                    head,
+                    rows,
+                } => {
                     let columns = head
                         .len()
                         .max(rows.iter().map(Vec::len).max().unwrap_or(0))
                         .max(1);
                     let border = ui.theme().border;
                     let muted = ui.theme().muted;
-                    ui.grid_cols(columns as u32).w_fill().my(6).children(|ui| {
+                    ui.grid_cols(columns as u32).w_fill().items_stretch().my(6).children(|ui| {
                         for row in std::iter::once(head).chain(rows.iter()) {
                             for index in 0..columns {
                                 let cell = row.get(index).cloned().unwrap_or_default();
                                 let is_head = std::ptr::eq(row, head);
+                                let align = match alignments
+                                    .get(index)
+                                    .copied()
+                                    .unwrap_or(Alignment::None)
+                                {
+                                    Alignment::Center => Align::Center,
+                                    Alignment::Right => Align::End,
+                                    _ => Align::Start,
+                                };
                                 ui.column()
                                     .w_fill()
                                     .p(6)
@@ -356,6 +387,7 @@ impl Preview {
                                                         max_width / columns as f32,
                                                         tx,
                                                         waker,
+                                                        Some(align),
                                                     ),
                                                 );
                                             });
@@ -371,6 +403,7 @@ impl Preview {
                                                     max_width / columns as f32,
                                                     tx,
                                                     waker,
+                                                    Some(align),
                                                 ),
                                             );
                                         }
@@ -398,6 +431,7 @@ impl Preview {
         max_width: f32,
         tx: &Sender<PreviewEvent>,
         waker: &Waker,
+        align: Option<Align>,
     ) -> Option<String> {
         let mut clicked = None;
         let mut start = 0;
@@ -409,7 +443,7 @@ impl Preview {
                 continue;
             }
             if start < index {
-                merge_click(&mut clicked, show_text_inlines(ui, &inlines[start..index]));
+                merge_click(&mut clicked, show_text_inlines(ui, &inlines[start..index], align));
             }
             if let Some(inline) = resource {
                 match inline {
@@ -470,7 +504,10 @@ impl Preview {
                 ui.alert(format!("无法显示图片 {alt}：{error}")).warning();
             }
             _ => {
-                ui.text(format!("正在加载图片：{alt}")).muted().text_sm();
+                ui.text(format!("正在加载图片：{alt}"))
+                    .muted()
+                    .text_sm()
+                    .selectable();
             }
         }
     }
@@ -565,10 +602,10 @@ impl Preview {
                 });
             }
             Some(Resource::Failed(_)) => {
-                ui.text(source).italic();
+                ui.text(source).italic().selectable();
             }
             _ => {
-                ui.text(source).italic().muted();
+                ui.text(source).italic().muted().selectable();
             }
         }
         let _ = dark;
@@ -591,15 +628,19 @@ fn show_bitmap(ui: &mut Ui<'_>, bitmap: &Bitmap, alt: &str, max_width: f32) {
     });
 }
 
-fn show_text_inlines(ui: &mut Ui<'_>, inlines: &[Inline]) -> Option<String> {
-    ui.rich_text::<String>(|text| {
-        for inline in inlines {
-            show_inline(text, inline, None);
-        }
-    })
-    .selectable()
-    .w_fill()
-    .clicked_key()
+fn show_text_inlines(ui: &mut Ui<'_>, inlines: &[Inline], align: Option<Align>) -> Option<String> {
+    let rich = ui
+        .rich_text::<String>(|text| {
+            for inline in inlines {
+                show_inline(text, inline, None);
+            }
+        })
+        .selectable()
+        .w_fill();
+    match align {
+        Some(align) => rich.text_align(align).clicked_key(),
+        None => rich.clicked_key(),
+    }
 }
 
 fn merge_click(clicked: &mut Option<String>, next: Option<String>) {
@@ -683,7 +724,7 @@ fn show_code(ui: &mut Ui<'_>, language: &str, code: &str, dark: bool) {
         .rounded_md()
         .children(|ui| {
             if !language.is_empty() {
-                ui.text(language).text_sm().muted();
+                ui.text(language).text_sm().muted().selectable();
             }
             for line in code.trim_end_matches('\n').lines() {
                 let ranges = highlighter.highlight_line(line, &SYNTAXES).ok();
@@ -784,6 +825,7 @@ fn parse_blocks(events: &[Event], index: &mut usize, stop: Option<TagEnd>) -> Ve
             }
             Event::Start(Tag::List(first)) => {
                 let ordered = first.is_some();
+                let start = first.unwrap_or(1);
                 *index += 1;
                 let mut items = Vec::new();
                 while *index < events.len() {
@@ -799,11 +841,16 @@ fn parse_blocks(events: &[Event], index: &mut usize, stop: Option<TagEnd>) -> Ve
                         _ => *index += 1,
                     }
                 }
-                blocks.push(Block::List { ordered, items });
+                blocks.push(Block::List {
+                    ordered,
+                    start,
+                    items,
+                });
             }
-            Event::Start(Tag::Table(_)) => {
+            Event::Start(Tag::Table(alignments)) => {
+                let alignments = alignments.clone();
                 *index += 1;
-                blocks.push(parse_table(events, index));
+                blocks.push(parse_table(events, index, alignments));
             }
             Event::Start(Tag::HtmlBlock) => {
                 *index += 1;
@@ -838,9 +885,11 @@ fn parse_blocks(events: &[Event], index: &mut usize, stop: Option<TagEnd>) -> Ve
                 blocks.push(Block::Paragraph(vec![plain(text.to_string())]));
                 *index += 1;
             }
+            event if is_inline_event(event) => {
+                blocks.push(Block::Paragraph(parse_block_inlines(events, index)));
+            }
             Event::Start(_) => {
                 *index += 1;
-                blocks.extend(parse_blocks(events, index, None));
             }
             Event::End(_) => {
                 *index += 1;
@@ -854,7 +903,7 @@ fn parse_blocks(events: &[Event], index: &mut usize, stop: Option<TagEnd>) -> Ve
     blocks
 }
 
-fn parse_table(events: &[Event], index: &mut usize) -> Block {
+fn parse_table(events: &[Event], index: &mut usize, alignments: Vec<Alignment>) -> Block {
     let mut head = Vec::new();
     let mut rows = Vec::new();
     while *index < events.len() {
@@ -874,7 +923,11 @@ fn parse_table(events: &[Event], index: &mut usize) -> Block {
             _ => *index += 1,
         }
     }
-    Block::Table { head, rows }
+    Block::Table {
+        alignments,
+        head,
+        rows,
+    }
 }
 
 fn parse_table_row(events: &[Event], index: &mut usize, stop: TagEnd) -> Vec<Vec<Inline>> {
@@ -895,34 +948,69 @@ fn parse_table_row(events: &[Event], index: &mut usize, stop: TagEnd) -> Vec<Vec
     cells
 }
 
+#[derive(Clone, Copy)]
+enum InlineStop {
+    Tag(TagEnd),
+    Block,
+}
+
+fn is_inline_event(event: &Event) -> bool {
+    match event {
+        Event::Text(_)
+        | Event::Code(_)
+        | Event::InlineMath(_)
+        | Event::DisplayMath(_)
+        | Event::TaskListMarker(_)
+        | Event::SoftBreak
+        | Event::HardBreak
+        | Event::Html(_)
+        | Event::InlineHtml(_)
+        | Event::FootnoteReference(_) => true,
+        Event::Start(
+            Tag::Emphasis
+            | Tag::Strong
+            | Tag::Strikethrough
+            | Tag::Link { .. }
+            | Tag::Image { .. }
+            | Tag::Superscript
+            | Tag::Subscript,
+        ) => true,
+        _ => false,
+    }
+}
+
 fn parse_inlines(events: &[Event], index: &mut usize, stop: TagEnd) -> Vec<Inline> {
     parse_inline_style(
         events,
         index,
-        stop,
-        Style {
-            bold: false,
-            italic: false,
-            strike: false,
-        },
+        InlineStop::Tag(stop),
+        Style::default(),
         None,
     )
+}
+
+fn parse_block_inlines(events: &[Event], index: &mut usize) -> Vec<Inline> {
+    parse_inline_style(events, index, InlineStop::Block, Style::default(), None)
 }
 
 fn parse_inline_style(
     events: &[Event],
     index: &mut usize,
-    stop: TagEnd,
+    stop: InlineStop,
     style: Style,
     link: Option<String>,
 ) -> Vec<Inline> {
     let mut inlines = Vec::new();
     while *index < events.len() {
-        match &events[*index] {
-            Event::End(end) if *end == stop => {
+        match stop {
+            InlineStop::Tag(end) if matches!(&events[*index], Event::End(current) if *current == end) => {
                 *index += 1;
                 break;
             }
+            InlineStop::Block if !is_inline_event(&events[*index]) => break,
+            _ => {}
+        }
+        match &events[*index] {
             Event::Text(value) => {
                 push_text(&mut inlines, value.to_string(), &style, link.clone());
                 *index += 1;
@@ -958,7 +1046,7 @@ fn parse_inline_style(
                 inlines.extend(parse_inline_style(
                     events,
                     index,
-                    TagEnd::Emphasis,
+                    InlineStop::Tag(TagEnd::Emphasis),
                     Style {
                         italic: true,
                         ..style.clone()
@@ -971,7 +1059,7 @@ fn parse_inline_style(
                 inlines.extend(parse_inline_style(
                     events,
                     index,
-                    TagEnd::Strong,
+                    InlineStop::Tag(TagEnd::Strong),
                     Style {
                         bold: true,
                         ..style.clone()
@@ -984,7 +1072,7 @@ fn parse_inline_style(
                 inlines.extend(parse_inline_style(
                     events,
                     index,
-                    TagEnd::Strikethrough,
+                    InlineStop::Tag(TagEnd::Strikethrough),
                     Style {
                         strike: true,
                         ..style.clone()
@@ -998,7 +1086,7 @@ fn parse_inline_style(
                 inlines.extend(parse_inline_style(
                     events,
                     index,
-                    TagEnd::Link,
+                    InlineStop::Tag(TagEnd::Link),
                     style.clone(),
                     Some(destination),
                 ));
@@ -1009,7 +1097,7 @@ fn parse_inline_style(
                 let alt = plain_text(&parse_inline_style(
                     events,
                     index,
-                    TagEnd::Image,
+                    InlineStop::Tag(TagEnd::Image),
                     style.clone(),
                     None,
                 ));
@@ -1080,5 +1168,72 @@ fn heading_level(level: HeadingLevel) -> u8 {
         HeadingLevel::H4 => 4,
         HeadingLevel::H5 => 5,
         HeadingLevel::H6 => 6,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tight_list_items_keep_inline_content_in_one_paragraph() {
+        let document = parse("1. **硬件服务层**：说明\n2. `f` 与 `B_ddr`\n\n## 后续\n");
+        assert_eq!(document.blocks.len(), 2);
+        let Block::List {
+            ordered,
+            start,
+            items,
+        } = &document.blocks[0]
+        else {
+            panic!("expected a list");
+        };
+        assert!(*ordered);
+        assert_eq!(*start, 1);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].len(), 1);
+        let Block::Paragraph(first) = &items[0][0] else {
+            panic!("expected a paragraph for the first item");
+        };
+        assert!(matches!(
+            &first[0],
+            Inline::Text {
+                text,
+                bold: true,
+                ..
+            } if text == "硬件服务层"
+        ));
+        assert!(matches!(&first[1], Inline::Text { text, bold: false, .. } if text.starts_with('：')));
+        assert_eq!(items[1].len(), 1);
+        let Block::Paragraph(second) = &items[1][0] else {
+            panic!("expected a paragraph for the second item");
+        };
+        assert!(matches!(&second[0], Inline::Code(code) if code == "f"));
+        assert!(matches!(document.blocks[1], Block::Heading(2, _)));
+    }
+
+    #[test]
+    fn ordered_lists_keep_their_start_number() {
+        let document = parse("3. 第三项\n4. 第四项\n");
+        let Block::List { start, items, .. } = &document.blocks[0] else {
+            panic!("expected a list");
+        };
+        assert_eq!(*start, 3);
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn table_keeps_column_alignments() {
+        let document = parse("| 参数 | 数值 |\n|---|---:|\n| f | 2.5 |\n");
+        let Block::Table {
+            alignments,
+            head,
+            rows,
+        } = &document.blocks[0]
+        else {
+            panic!("expected a table");
+        };
+        assert_eq!(alignments, &[Alignment::None, Alignment::Right]);
+        assert_eq!(head.len(), 2);
+        assert_eq!(rows.len(), 1);
     }
 }

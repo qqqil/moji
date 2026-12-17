@@ -1,8 +1,7 @@
 //! 数据层：笔记模型 + 仓库抽象（Repository）。
 //!
 //! 桌面端当前使用内存仓库 [`InMemoryRepo`]，方便无网络运行与演示。
-//! 后续接入 Web 端 REST API 时，实现 [`NotesRepo`] 即可替换（见文件末尾注释），
-//! UI 层代码无需改动。
+//! 后续接入本地持久化时，实现 [`NotesRepo`] 即可替换，UI 层代码无需改动。
 
 use std::{
     fs, io,
@@ -10,12 +9,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// 一条笔记。字段与 Web 端 `shared/types.ts` 的 `Note` 对应
-/// （`id / title / content / pinned / updated_at`）。
+/// 一条笔记：`id / title / content / pinned / updated_at`。
 ///
 /// 骨架为演示简化：`id` 用 `u64` 自增、`updated_at` 用秒级时间戳。
-/// 真实 REST 契约里 `id` 是 UUID 字符串、`updatedAt` 是 ISO-8601 UTC 字符串，
-/// 见文件末尾「REST 后端占位」；接真实后端时把这两个字段的类型一起改掉。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub id: u64,
@@ -103,7 +99,7 @@ pub fn format_relative_time(updated_at: u64) -> String {
     }
 }
 
-/// 笔记仓库抽象。桌面端和未来的 REST / SQLite 后端都实现它。
+/// 笔记仓库抽象。桌面端和未来的本地持久化后端都实现它。
 pub trait NotesRepo {
     /// 列出全部笔记（顺序由仓库决定，UI 会再做置顶排序）。
     fn list(&self) -> Vec<Note>;
@@ -159,7 +155,7 @@ impl NotesRepo for InMemoryRepo {
     }
 }
 
-/// 示例数据，和 Web 端「墨记」的默认笔记保持一致。
+/// 示例笔记数据。
 fn seed_notes() -> Vec<Note> {
     let now = now_secs();
 
@@ -204,7 +200,6 @@ fn seed_notes() -> Vec<Note> {
 ## 待办
 
 - [x] 搭好桌面端 CPUI 骨架
-- [ ] 接入 REST API（`/api/notes`）
 - [ ] 支持 SQLite 本地持久化
 - [ ] 添加笔记标签与全文搜索
 
@@ -254,61 +249,3 @@ fn main() -> Result<(), cpui::Error> {
 
     vec![welcome, plan, study]
 }
-
-// ---------------------------------------------------------------------------
-// REST 后端占位（默认注释掉，不发起任何网络请求）
-//
-// 真实 Web 契约（对照 src/lib/api.ts、server/routes/notes.ts、shared/types.ts）：
-//   GET    /api/notes        -> { notes: Note[], total: number }
-//   POST   /api/notes        -> 201 { note: Note }
-//   GET    /api/notes/:id    -> { note: Note }
-//   PATCH  /api/notes/:id    -> { note: Note }     只传需要修改的字段（title/content/pinned）
-//   DELETE /api/notes/:id    -> 204，无响应体
-//   Note = { id: string(UUID), title, content, pinned, createdAt, updatedAt }
-//          updatedAt 为 ISO-8601 UTC 字符串（JS toISOString()）
-//   鉴权：Authorization: Bearer $NOTES_API_TOKEN（服务端未配置 Token 时可省略）
-//   错误体：{ error: { code, message } }，常见 400/401/404/413
-//
-// 与本骨架的差异（接后端时需同步修改）：
-//   - 骨架 Note.id 是 u64 自增；真实是 UUID 字符串 -> 改成 String
-//   - 骨架 updated_at 是秒级 u64；真实是 ISO-8601 字符串 -> 改成 String
-//   - 更新用 PATCH（部分字段），不是 PUT 全量替换
-//   - 列表/单条响应都有信封（notes/total、note），不是裸数组
-//
-// 接入步骤：
-//   1. Cargo.toml 增加 reqwest（blocking + json）与 serde，在后台线程发送请求，
-//      再通过通道和 Waker 通知 UI，避免阻塞界面。
-//   2. 按真实契约实现 NotesRepo（id: String 版本），然后在 WindowState::new 里把
-//      `Box::new(InMemoryRepo::seeded())` 换成 `Box::new(RestRepo::new(base_url, token))`。
-//   3. Token 从 config.json（Unix 下 0600）读取，不要硬编码或提交进仓库。
-//
-// 伪代码（按上面的类型调整后取消注释）：
-// ```rust
-// struct RestRepo { base: String, token: Option<String>, client: reqwest::blocking::Client }
-//
-// #[derive(serde::Deserialize)]
-// struct NotesResponse { notes: Vec<NoteDto>, total: usize }
-// #[derive(serde::Deserialize)]
-// struct NoteResponse { note: NoteDto }
-// #[derive(serde::Deserialize)]
-// struct NoteDto {
-//     id: String,
-//     title: String,
-//     content: String,
-//     pinned: bool,
-//     #[serde(rename = "updatedAt")]
-//     updated_at: String,
-// }
-//
-// fn auth(&self, req: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
-//     match &self.token {
-//         Some(token) => req.bearer_auth(token),
-//         None => req,
-//     }
-// }
-//
-// // list:    GET  {base}/notes        -> NotesResponse.notes
-// // create:  POST {base}/notes        body {"title","content","pinned"}  -> NoteResponse.note
-// // update:  PATCH {base}/notes/{id}  body 只含改动字段              -> NoteResponse.note
-// // delete:  DELETE {base}/notes/{id} -> 204
-// ```
