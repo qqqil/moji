@@ -8,7 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
-cpui = { path = "/home/andy/work/github/cpui/crates/cpui", features = ["jpeg", "webp"] }
+cpui = { path = "../../cpui/crates/cpui", features = ["jpeg", "webp"] }
 data-url = "0.3.2"
 dirs = "6.0.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico", "tiff", "pnm"] }

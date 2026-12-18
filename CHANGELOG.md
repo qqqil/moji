@@ -10,6 +10,7 @@
 
 ### 新增
 
+- 新增 Windows PowerShell 构建/安装脚本 `desktop/build.ps1` 与 `desktop/install.ps1`：支持 release 编译、安装到 `%LOCALAPPDATA%\Programs\Moji`、创建开始菜单快捷方式并在 `HKCU\Software\Classes` 注册 Markdown 打开方式。
 - 新增独立 `MarkdownView` 组件与 `MarkdownStyle` 排版配置：封装 Markdown 解析、异步资源、滚动锚点和 CPUI 渲染，统一页面留白、行高、标题层级与各块间距，优化引用/表格/代码块/提示块视觉样式。
 - Markdown 语法扩展：支持脚注、定义列表、GFM 提示块（NOTE/TIP/IMPORTANT/WARNING/CAUTION）、上下标、智能标点和 YAML front matter。
 - 大文档渲染优化：超过阈值时使用 CPUI 虚拟列表只渲染可见块，虚拟列表滚动位置改用顶部行锚点记忆；代码块高亮结果按语言/源码/主题缓存，未变更源码不会重复解析。
@@ -18,6 +19,8 @@
 
 ### 修复
 
+- 修复 Windows 上已安装的 release 版启动时额外弹出 cmd 控制台窗口：入口启用 `windows_subsystem = "windows"`（debug 构建保留控制台），Chrome/Chromium 子进程启动使用 `CREATE_NO_WINDOW`，外部链接改用 `explorer.exe` 打开而不再经过 `cmd /C start`。
+- 适配 Windows 平台：自动查找 Chrome/Edge/Chromium 安装路径，本地文件转换为合法的 `file:///` URL（含百分号转义和 `\\?\` 处理），并清理 `canonicalize` 在 Windows 返回的 `\\?\` 路径前缀；`desktop/Cargo.toml` 的 CPUI 依赖改为相对路径 `../../cpui/crates/cpui`，便于跨平台编译。
 - 修复 Markdown 链接后紧跟中文标点时文字重叠：本地 CPUI `rich.rs` 合并绘制相邻富文本 run 时为每个 run 使用自身 x 坐标，而不是共用组起点坐标。
 
 ## 2026-12-17

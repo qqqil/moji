@@ -18,3 +18,11 @@ cd desktop
 cd desktop
 ./install.sh
 ```
+
+Windows（PowerShell）：
+
+```powershell
+cd desktop
+.\build.ps1 -Release
+.\install.ps1
+```

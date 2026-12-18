@@ -254,7 +254,7 @@ impl MojiApp {
 
     fn open_path_update(&mut self, path: PathBuf, app: &mut AppControl<'_>) {
         let display_path = path.clone();
-        let path = match path.canonicalize() {
+        let path = match crate::model::canonicalize(&path) {
             Ok(path) => path,
             Err(error) => {
                 if let Some(state) = self.states.get_mut(&Window::MAIN) {
@@ -301,7 +301,7 @@ impl MojiApp {
 
     fn open_path_ui(&mut self, from: Window, path: PathBuf, ui: &mut Ui<'_>) {
         let display_path = path.clone();
-        let path = match path.canonicalize() {
+        let path = match crate::model::canonicalize(&path) {
             Ok(path) => path,
             Err(error) => {
                 if let Some(state) = self.states.get_mut(&from) {
@@ -1687,11 +1687,7 @@ fn open_external(target: &str) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("open");
     #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut command = std::process::Command::new("cmd");
-        command.arg("/C").arg("start").arg("");
-        command
-    };
+    let mut command = std::process::Command::new("explorer.exe");
     #[cfg(all(unix, not(target_os = "macos")))]
     let mut command = std::process::Command::new("xdg-open");
     command.arg(target).spawn()?;

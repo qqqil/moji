@@ -5,7 +5,7 @@
 
 use std::{
     fs, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -63,8 +63,25 @@ pub struct OpenedFile {
     pub note: Note,
 }
 
-pub fn open_markdown(path: PathBuf) -> io::Result<OpenedFile> {
+pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
     let path = path.canonicalize()?;
+    #[cfg(windows)]
+    {
+        // Windows 的 canonicalize 会加上 \\?\ 前缀，界面显示和 file URL 都不需要它。
+        if let Some(text) = path.to_str() {
+            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                return Ok(PathBuf::from(format!(r"\\{rest}")));
+            }
+            if let Some(rest) = text.strip_prefix(r"\\?\") {
+                return Ok(PathBuf::from(rest));
+            }
+        }
+    }
+    Ok(path)
+}
+
+pub fn open_markdown(path: PathBuf) -> io::Result<OpenedFile> {
+    let path = canonicalize(&path)?;
     let content = fs::read_to_string(&path)?;
     let title = path
         .file_stem()

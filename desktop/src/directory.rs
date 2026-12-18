@@ -16,7 +16,7 @@ pub struct DirectoryNode {
 
 impl OpenDirectory {
     pub fn read(path: PathBuf) -> io::Result<Self> {
-        let path = path.canonicalize()?;
+        let path = crate::model::canonicalize(&path)?;
         if !path.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

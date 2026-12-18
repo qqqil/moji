@@ -29,7 +29,19 @@ cd desktop
 ./run.sh -- README.md # 打开并编辑指定文件；文件参数位于 -- 之后
 ```
 
-脚本将 `CARGO_HOME` 默认设为 `notes/.cache/cargo-home`，将 `CARGO_TARGET_DIR` 默认设为 `notes/.cache/cpui-target`。已有环境变量优先。`build.sh` 会在离线构建失败后联网解析一次；之后使用 `Cargo.lock`。
+Windows（PowerShell）：
+
+```powershell
+cd desktop
+.\build.ps1                  # debug 编译（保留控制台日志）
+.\build.ps1 -Release         # release 编译（启动时不显示 cmd 控制台窗口）
+.\build.ps1 -Release -Run    # 编译后直接运行
+.\install.ps1                # release 编译、用户级安装并注册 Markdown 打开方式
+```
+
+`install.ps1` 默认安装到 `%LOCALAPPDATA%\Programs\Moji`，复制可执行文件和许可证，创建开始菜单快捷方式，并在 `HKCU\Software\Classes` 注册 `.md/.markdown/.mdown/.mkd` 的“打开方式”；可用 `-Prefix` 或 `MOJI_PREFIX` 修改安装目录。若 PowerShell 执行策略阻止脚本，可运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1`。release 构建启用 `windows_subsystem = "windows"`，启动时不会弹出控制台窗口；debug 构建保留控制台便于查看日志。Windows 上会自动查找 Chrome/Edge/Chromium，也可用 `MOJI_CHROME` 指定路径。
+
+Unix 脚本将 `CARGO_HOME` 默认设为 `notes/.cache/cargo-home`，将 `CARGO_TARGET_DIR` 默认设为 `notes/.cache/cpui-target`。已有环境变量优先。`build.sh` 会在离线构建失败后联网解析一次；之后使用 `Cargo.lock`。PowerShell 脚本沿用系统 Cargo 环境，`CARGO_TARGET_DIR` 设置后同样优先使用。
 
 手动等价命令：
 
@@ -43,10 +55,10 @@ cargo build --locked -j 8
 cargo run --locked
 ```
 
-CPUI 通过本地路径依赖引入：
+CPUI 通过本地相对路径依赖引入，需要将 CPUI 仓库检出在 `notes` 同级的 `cpui/` 目录（Linux 与 Windows 均保持该相对布局）：
 
 ```toml
-cpui = { path = "/home/andy/work/github/cpui/crates/cpui", features = ["jpeg", "webp"] }
+cpui = { path = "../../cpui/crates/cpui", features = ["jpeg", "webp"] }
 ```
 
 Markdown 渲染封装为独立组件 `markdown::MarkdownView`：通过 `MarkdownStyle` 配置页面留白、行高、标题字号、段落/列表/引用/代码/表格间距，以及大文档虚拟化阈值；外部编辑器只需调用 `parse()` 提交源码、`apply()` 接收异步事件、`show()` 绘制并返回 `MarkdownOutput`（链接点击、滚动区域与虚拟滚动锚点）。

@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod clipboard;
 mod directory;
@@ -28,7 +30,7 @@ cpui::actions! {
 fn main() {
     let requested_path = std::env::args_os().nth(1).map(|path| {
         let path = PathBuf::from(path);
-        path.canonicalize().unwrap_or(path)
+        model::canonicalize(&path).unwrap_or(path)
     });
     if instance::forward_to_existing(requested_path.as_deref()) {
         return;

@@ -151,6 +151,7 @@ fn chrome_binary() -> Result<PathBuf, String> {
         }
         return Err(format!("MOJI_CHROME 不存在：{}", path.display()));
     }
+    #[cfg(not(windows))]
     for candidate in [
         "/opt/google/chrome/chrome",
         "/usr/bin/google-chrome-stable",
@@ -163,11 +164,37 @@ fn chrome_binary() -> Result<PathBuf, String> {
             return Ok(path);
         }
     }
-    Err("未找到 Chrome/Chromium，可通过 MOJI_CHROME 指定路径".to_string())
+    #[cfg(windows)]
+    {
+        let roots = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "LOCALAPPDATA"]
+            .into_iter()
+            .filter_map(|name| std::env::var_os(name).map(PathBuf::from))
+            .collect::<Vec<_>>();
+        let browsers = [
+            r"Google\Chrome\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe",
+            r"Chromium\Application\chrome.exe",
+        ];
+        for root in &roots {
+            for browser in browsers {
+                let path = root.join(browser);
+                if path.is_file() {
+                    return Ok(path);
+                }
+            }
+        }
+    }
+    Err("未找到 Chrome/Chromium/Edge，可通过 MOJI_CHROME 指定路径".to_string())
 }
 
 fn chrome_command(profile: &Path) -> Result<Command, String> {
     let mut command = Command::new(chrome_binary()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
         .arg("--headless=new")
         .arg("--disable-gpu")
@@ -236,5 +263,59 @@ fn chrome_error(output: &std::process::Output) -> String {
 }
 
 fn file_url(path: &Path) -> String {
-    format!("file://{}", path.display())
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    let url = {
+        let text = raw.replace('\\', "/");
+        let text = if let Some(rest) = text.strip_prefix("//?/UNC/") {
+            format!("//{rest}")
+        } else if let Some(rest) = text.strip_prefix("//?/") {
+            rest.to_string()
+        } else {
+            text
+        };
+        if text.starts_with("//") {
+            format!("file:{text}")
+        } else if text.starts_with('/') {
+            format!("file://{text}")
+        } else {
+            format!("file:///{text}")
+        }
+    };
+    #[cfg(not(windows))]
+    let url = format!("file://{raw}");
+    encode_url(&url)
+}
+
+fn encode_url(url: &str) -> String {
+    let mut output = String::with_capacity(url.len());
+    for &byte in url.as_bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'/'
+                    | b':'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b'@'
+            )
+        {
+            output.push(byte as char);
+        } else {
+            output.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    output
 }
