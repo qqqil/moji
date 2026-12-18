@@ -407,6 +407,7 @@ impl App for MojiApp {
 
     fn close_requested(&mut self, window: Window) -> bool {
         if let Some(state) = self.states.get_mut(&window) {
+            state.flush_scroll_memory();
             state.persist_sync(&self.save_tx, window);
             return state.save_status != SaveStatus::Error;
         }
@@ -464,6 +465,10 @@ impl WindowState {
         if explicit_file && let Some(file) = &opened_file {
             session.record_file(file.path.clone());
         }
+        let scroll_memory = session
+            .file_scrolls()
+            .map(|(path, offset)| (DocKey::File(path.to_path_buf()), offset))
+            .collect();
 
         let mut repo: Box<dyn NotesRepo> = Box::new(InMemoryRepo::seeded());
         let opened_id = opened_file.as_ref().map(|file| file.note.id);
@@ -493,7 +498,7 @@ impl WindowState {
             search: String::new(),
             preview: Preview::default(),
             preview_key: None,
-            scroll_memory: HashMap::new(),
+            scroll_memory,
             scroll_owner: None,
             scroll_restore: None,
             preview_mode: false,
@@ -537,13 +542,29 @@ impl WindowState {
     }
 
     fn select_note(&mut self, id: u64) {
+        if self.selected_id != Some(id) && self.external_file.is_some() {
+            self.flush_scroll_memory();
+        }
         self.selected_id = Some(id);
         self.save_status = SaveStatus::Saved;
         self.preview_due = Some(Instant::now());
     }
 
+    fn flush_scroll_memory(&mut self) {
+        let offsets = self
+            .scroll_memory
+            .iter()
+            .filter_map(|(key, offset)| match key {
+                DocKey::File(path) => Some((path.clone(), *offset)),
+                DocKey::Note(_) => None,
+            })
+            .collect::<Vec<_>>();
+        self.session.set_file_scrolls(&offsets);
+    }
+
     fn apply_opened_file(&mut self, file: OpenedFile) {
         self.session.record_file(file.path.clone());
+        self.flush_scroll_memory();
         self.external_file = Some(ExternalFile {
             note_id: file.note.id,
             path: file.path.clone(),
@@ -662,6 +683,7 @@ impl WindowState {
         self.selected_id = self.notes.first().map(|note| note.id);
         self.preview = Preview::default();
         self.preview_due = Some(Instant::now());
+        self.flush_scroll_memory();
         self.session.close_file();
         self.directory_error = None;
         self.save_status = SaveStatus::Saved;

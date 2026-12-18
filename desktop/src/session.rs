@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -37,12 +38,19 @@ impl RecentEntry {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ScrollEntry {
+    path: PathBuf,
+    offset: f32,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SessionState {
     last_file: Option<PathBuf>,
     last_directory: Option<PathBuf>,
     recent: Vec<RecentEntry>,
+    scroll: Vec<ScrollEntry>,
 }
 
 pub struct SessionStore {
@@ -79,6 +87,41 @@ impl SessionStore {
 
     pub fn recent(&self) -> &[RecentEntry] {
         &self.state.recent
+    }
+
+    pub fn file_scrolls(&self) -> impl Iterator<Item = (&Path, f32)> {
+        self.state
+            .scroll
+            .iter()
+            .map(|entry| (entry.path.as_path(), entry.offset))
+    }
+
+    pub fn set_file_scrolls(&mut self, offsets: &[(PathBuf, f32)]) {
+        let recent_files = self
+            .state
+            .recent
+            .iter()
+            .filter(|entry| entry.kind == RecentKind::File)
+            .map(|entry| entry.path.as_path())
+            .collect::<HashSet<_>>();
+        let mut merged = self
+            .state
+            .scroll
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.offset))
+            .collect::<HashMap<_, _>>();
+        for (path, offset) in offsets {
+            if recent_files.contains(path.as_path()) {
+                merged.insert(path.clone(), *offset);
+            }
+        }
+        merged.retain(|path, offset| recent_files.contains(path.as_path()) && *offset > 0.0);
+        self.state.scroll = merged
+            .into_iter()
+            .map(|(path, offset)| ScrollEntry { path, offset })
+            .collect();
+        self.state.scroll.sort_by(|a, b| a.path.cmp(&b.path));
+        self.save();
     }
 
     pub fn record_file(&mut self, path: PathBuf) {
