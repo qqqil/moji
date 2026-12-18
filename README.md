@@ -19,7 +19,7 @@ cd desktop
 ./install.sh
 ```
 
-Windows（PowerShell）：
+Windows：双击 `desktop\install.cmd`，或在 PowerShell 中运行：
 
 ```powershell
 cd desktop

@@ -39,6 +39,8 @@ cd desktop
 .\install.ps1                # release 编译、用户级安装并注册 Markdown 打开方式
 ```
 
+Windows 默认把 `.ps1` 关联为记事本，直接双击会打开脚本而不是执行；双击请用 `install.cmd`（或 `build.cmd -Release`），它们会用 `-ExecutionPolicy Bypass` 调起对应的 PowerShell 脚本并在出错时保留窗口。也可以右键 `install.ps1` 选择“使用 PowerShell 运行”。
+
 `install.ps1` 默认安装到 `%LOCALAPPDATA%\Programs\Moji`，复制可执行文件和许可证，创建开始菜单快捷方式，并在 `HKCU\Software\Classes` 注册 `.md/.markdown/.mdown/.mkd` 的“打开方式”；可用 `-Prefix` 或 `MOJI_PREFIX` 修改安装目录。若 PowerShell 执行策略阻止脚本，可运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1`。release 构建启用 `windows_subsystem = "windows"`，启动时不会弹出控制台窗口；debug 构建保留控制台便于查看日志。Windows 上会自动查找 Chrome/Edge/Chromium，也可用 `MOJI_CHROME` 指定路径。
 
 Unix 脚本将 `CARGO_HOME` 默认设为 `notes/.cache/cargo-home`，将 `CARGO_TARGET_DIR` 默认设为 `notes/.cache/cpui-target`。已有环境变量优先。`build.sh` 会在离线构建失败后联网解析一次；之后使用 `Cargo.lock`。PowerShell 脚本沿用系统 Cargo 环境，`CARGO_TARGET_DIR` 设置后同样优先使用。
