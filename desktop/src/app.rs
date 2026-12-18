@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs, io,
     net::TcpListener,
     path::{Path, PathBuf},
@@ -431,6 +431,7 @@ struct WindowState {
     search: String,
     preview: Preview,
     preview_key: Option<DocKey>,
+    builtin_notes: HashSet<u64>,
     scroll_memory: HashMap<DocKey, f32>,
     scroll_owner: Option<(DocKey, Id)>,
     scroll_restore: Option<f32>,
@@ -465,13 +466,24 @@ impl WindowState {
         if explicit_file && let Some(file) = &opened_file {
             session.record_file(file.path.clone());
         }
-        let scroll_memory = session
-            .file_scrolls()
-            .map(|(path, offset)| (DocKey::File(path.to_path_buf()), offset))
-            .collect();
 
         let mut repo: Box<dyn NotesRepo> = Box::new(InMemoryRepo::seeded());
         let opened_id = opened_file.as_ref().map(|file| file.note.id);
+        let builtin_notes = repo
+            .list()
+            .into_iter()
+            .map(|note| note.id)
+            .collect::<HashSet<_>>();
+        let scroll_memory = session
+            .file_scrolls()
+            .map(|(path, offset)| (DocKey::File(path.to_path_buf()), offset))
+            .chain(
+                session
+                    .note_scrolls()
+                    .filter(|(id, _)| builtin_notes.contains(id))
+                    .map(|(id, offset)| (DocKey::Note(id), offset)),
+            )
+            .collect();
         let external_file = opened_file.as_ref().map(|file| ExternalFile {
             note_id: file.note.id,
             path: file.path.clone(),
@@ -498,6 +510,7 @@ impl WindowState {
             search: String::new(),
             preview: Preview::default(),
             preview_key: None,
+            builtin_notes,
             scroll_memory,
             scroll_owner: None,
             scroll_restore: None,
@@ -551,15 +564,18 @@ impl WindowState {
     }
 
     fn flush_scroll_memory(&mut self) {
-        let offsets = self
-            .scroll_memory
-            .iter()
-            .filter_map(|(key, offset)| match key {
-                DocKey::File(path) => Some((path.clone(), *offset)),
-                DocKey::Note(_) => None,
-            })
-            .collect::<Vec<_>>();
-        self.session.set_file_scrolls(&offsets);
+        let mut files = Vec::new();
+        let mut notes = Vec::new();
+        for (key, offset) in &self.scroll_memory {
+            match key {
+                DocKey::File(path) => files.push((path.clone(), *offset)),
+                DocKey::Note(id) if self.builtin_notes.contains(id) => {
+                    notes.push((*id, *offset));
+                }
+                DocKey::Note(_) => {}
+            }
+        }
+        self.session.set_scrolls(&files, &notes);
     }
 
     fn apply_opened_file(&mut self, file: OpenedFile) {

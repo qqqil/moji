@@ -44,6 +44,12 @@ struct ScrollEntry {
     offset: f32,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct NoteScrollEntry {
+    id: u64,
+    offset: f32,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SessionState {
@@ -51,6 +57,7 @@ struct SessionState {
     last_directory: Option<PathBuf>,
     recent: Vec<RecentEntry>,
     scroll: Vec<ScrollEntry>,
+    note_scroll: Vec<NoteScrollEntry>,
 }
 
 pub struct SessionStore {
@@ -96,7 +103,14 @@ impl SessionStore {
             .map(|entry| (entry.path.as_path(), entry.offset))
     }
 
-    pub fn set_file_scrolls(&mut self, offsets: &[(PathBuf, f32)]) {
+    pub fn note_scrolls(&self) -> impl Iterator<Item = (u64, f32)> {
+        self.state
+            .note_scroll
+            .iter()
+            .map(|entry| (entry.id, entry.offset))
+    }
+
+    pub fn set_scrolls(&mut self, files: &[(PathBuf, f32)], notes: &[(u64, f32)]) {
         let recent_files = self
             .state
             .recent
@@ -110,7 +124,7 @@ impl SessionStore {
             .iter()
             .map(|entry| (entry.path.clone(), entry.offset))
             .collect::<HashMap<_, _>>();
-        for (path, offset) in offsets {
+        for (path, offset) in files {
             if recent_files.contains(path.as_path()) {
                 merged.insert(path.clone(), *offset);
             }
@@ -121,6 +135,22 @@ impl SessionStore {
             .map(|(path, offset)| ScrollEntry { path, offset })
             .collect();
         self.state.scroll.sort_by(|a, b| a.path.cmp(&b.path));
+
+        let mut merged_notes = self
+            .state
+            .note_scroll
+            .iter()
+            .map(|entry| (entry.id, entry.offset))
+            .collect::<HashMap<_, _>>();
+        for (id, offset) in notes {
+            merged_notes.insert(*id, *offset);
+        }
+        merged_notes.retain(|_, offset| *offset > 0.0);
+        self.state.note_scroll = merged_notes
+            .into_iter()
+            .map(|(id, offset)| NoteScrollEntry { id, offset })
+            .collect();
+        self.state.note_scroll.sort_by_key(|entry| entry.id);
         self.save();
     }
 
