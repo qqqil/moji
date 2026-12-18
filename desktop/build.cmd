@@ -3,14 +3,9 @@ setlocal
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0build.ps1" %*
 set "CODE=%ERRORLEVEL%"
 if not "%CODE%"=="0" (
-  echo.
-  echo Build failed (exit code %CODE%).
+  echo Build failed with exit code %CODE%.
   pause
   exit /b %CODE%
 )
-echo %cmdcmdline% | findstr /i /c:"/c" >nul
-if not errorlevel 1 (
-  echo.
-  pause
-)
+if not defined MOJI_NO_PAUSE pause
 exit /b 0

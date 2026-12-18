@@ -19,6 +19,7 @@
 
 ### 修复
 
+- 修复 Windows 双击 `install.cmd`/`build.cmd` 结束时出现“此时不应有 .”批处理解析错误：移除对 `%cmdcmdline%` 的探测，改为结束后直接暂停（命令行可设 `MOJI_NO_PAUSE=1` 跳过）。
 - 修复 Windows 上已安装的 release 版启动时额外弹出 cmd 控制台窗口：入口启用 `windows_subsystem = "windows"`（debug 构建保留控制台），Chrome/Chromium 子进程启动使用 `CREATE_NO_WINDOW`，外部链接改用 `explorer.exe` 打开而不再经过 `cmd /C start`。
 - 适配 Windows 平台：自动查找 Chrome/Edge/Chromium 安装路径，本地文件转换为合法的 `file:///` URL（含百分号转义和 `\\?\` 处理），并清理 `canonicalize` 在 Windows 返回的 `\\?\` 路径前缀；`desktop/Cargo.toml` 的 CPUI 依赖改为相对路径 `../../cpui/crates/cpui`，便于跨平台编译。
 - 修复 Markdown 链接后紧跟中文标点时文字重叠：本地 CPUI `rich.rs` 合并绘制相邻富文本 run 时为每个 run 使用自身 x 坐标，而不是共用组起点坐标。
