@@ -8,8 +8,8 @@ use std::{
 };
 
 use cpui::{
-    App, AppControl, Appearance, FileDialog, FileDialogOutcome, IconName, Key, Options, Response,
-    Tone, TreeUi, Ui, Waker, Window,
+    App, AppControl, Appearance, FileDialog, FileDialogOutcome, IconName, Id, Key, Options,
+    Response, Tone, TreeUi, Ui, Waker, Window,
 };
 
 use crate::{
@@ -44,6 +44,12 @@ impl SaveStatus {
 struct ExternalFile {
     note_id: u64,
     path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DocKey {
+    File(PathBuf),
+    Note(u64),
 }
 
 struct SaveRequest {
@@ -423,6 +429,10 @@ struct WindowState {
     session: SessionStore,
     search: String,
     preview: Preview,
+    preview_key: Option<DocKey>,
+    scroll_memory: HashMap<DocKey, f32>,
+    scroll_owner: Option<(DocKey, Id)>,
+    scroll_restore: Option<f32>,
     preview_mode: bool,
     preview_due: Option<Instant>,
     save_status: SaveStatus,
@@ -482,6 +492,10 @@ impl WindowState {
             session,
             search: String::new(),
             preview: Preview::default(),
+            preview_key: None,
+            scroll_memory: HashMap::new(),
+            scroll_owner: None,
+            scroll_restore: None,
             preview_mode: false,
             preview_due: Some(Instant::now()),
             save_status: SaveStatus::Saved,
@@ -514,6 +528,14 @@ impl WindowState {
             .map(|file| file.path.clone())
     }
 
+    fn current_doc_key(&self) -> Option<DocKey> {
+        if let Some(path) = self.current_file_path() {
+            Some(DocKey::File(path))
+        } else {
+            self.selected_id.map(DocKey::Note)
+        }
+    }
+
     fn select_note(&mut self, id: u64) {
         self.selected_id = Some(id);
         self.save_status = SaveStatus::Saved;
@@ -532,6 +554,9 @@ impl WindowState {
         sort_notes(&mut self.notes);
         self.preview_mode = false;
         self.preview = Preview::default();
+        self.preview_key = None;
+        self.scroll_owner = None;
+        self.scroll_restore = None;
         self.preview_due = Some(Instant::now());
         self.directory_error = None;
         self.save_status = SaveStatus::Saved;
@@ -790,6 +815,7 @@ impl WindowState {
                 .selected_note()
                 .map(|note| note.content.clone())
                 .unwrap_or_default();
+            self.preview_key = self.current_doc_key();
             let waker = ui.waker();
             self.preview.parse(window, &content, preview_tx, &waker);
         } else if let Some(due) = self.preview_due {
@@ -1378,11 +1404,28 @@ impl WindowState {
             (width - self.sidebar_width - 90.0).max(240.0)
         };
         let mut clicked = None;
-        ui.scroll().fill().p(20).children(|ui| {
+        let (_, area) = ui.scroll().fill().p(20).children_with_response(|ui| {
             clicked = self
                 .preview
                 .show(ui, window, note_path, dark, max_width, preview_tx);
         });
+        let key = self.current_doc_key();
+        let ready = self.preview.is_ready() && key.is_some() && self.preview_key == key;
+        if ready && let Some(key) = key {
+            let area_id = area.id();
+            if self.scroll_owner.as_ref() != Some(&(key.clone(), area_id)) {
+                self.scroll_owner = Some((key.clone(), area_id));
+                self.scroll_restore = self.scroll_memory.get(&key).copied();
+            }
+            if let Some(target) = self.scroll_restore {
+                ui.set_scroll_offset(&area, target);
+                if self.preview.is_settled() {
+                    self.scroll_restore = None;
+                }
+            } else if let Some(metrics) = ui.scroll_metrics(&area) {
+                self.scroll_memory.insert(key, metrics.offset);
+            }
+        }
         clicked
     }
 

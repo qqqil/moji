@@ -122,6 +122,7 @@ enum Resource<T> {
 pub struct Preview {
     document: Document,
     generation: u64,
+    loaded: bool,
     images: HashMap<String, Resource<Bitmap>>,
     diagrams: HashMap<MermaidKey, Resource<Bitmap>>,
     formulas: HashMap<FormulaKey, Resource<latex::RenderedFormula>>,
@@ -139,6 +140,7 @@ impl Preview {
     ) {
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         self.generation = generation;
+        self.loaded = false;
         let source = source.to_string();
         let tx = tx.clone();
         let waker = waker.clone();
@@ -153,6 +155,25 @@ impl Preview {
         });
     }
 
+    pub fn is_ready(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn is_settled(&self) -> bool {
+        !self
+            .images
+            .values()
+            .any(|resource| matches!(resource, Resource::Pending))
+            && !self
+                .diagrams
+                .values()
+                .any(|resource| matches!(resource, Resource::Pending))
+            && !self
+                .formulas
+                .values()
+                .any(|resource| matches!(resource, Resource::Pending))
+    }
+
     pub fn apply(&mut self, event: PreviewEvent) {
         match event {
             PreviewEvent::Parsed {
@@ -162,6 +183,7 @@ impl Preview {
             } => {
                 if generation == self.generation {
                     self.document = document;
+                    self.loaded = true;
                 }
             }
             PreviewEvent::Image {
