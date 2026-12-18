@@ -38,16 +38,37 @@ impl RecentEntry {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SavedScroll {
+    pub offset: f32,
+    pub row: Option<usize>,
+    pub row_offset: f32,
+}
+
+impl SavedScroll {
+    fn is_scrolled(self) -> bool {
+        self.offset > 0.0 || self.row.unwrap_or(0) > 0 || self.row_offset > 0.0
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ScrollEntry {
     path: PathBuf,
     offset: f32,
+    #[serde(default)]
+    row: Option<usize>,
+    #[serde(default)]
+    row_offset: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct NoteScrollEntry {
     id: u64,
     offset: f32,
+    #[serde(default)]
+    row: Option<usize>,
+    #[serde(default)]
+    row_offset: f32,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -96,21 +117,33 @@ impl SessionStore {
         &self.state.recent
     }
 
-    pub fn file_scrolls(&self) -> impl Iterator<Item = (&Path, f32)> {
-        self.state
-            .scroll
-            .iter()
-            .map(|entry| (entry.path.as_path(), entry.offset))
+    pub fn file_scrolls(&self) -> impl Iterator<Item = (&Path, SavedScroll)> {
+        self.state.scroll.iter().map(|entry| {
+            (
+                entry.path.as_path(),
+                SavedScroll {
+                    offset: entry.offset,
+                    row: entry.row,
+                    row_offset: entry.row_offset,
+                },
+            )
+        })
     }
 
-    pub fn note_scrolls(&self) -> impl Iterator<Item = (u64, f32)> {
-        self.state
-            .note_scroll
-            .iter()
-            .map(|entry| (entry.id, entry.offset))
+    pub fn note_scrolls(&self) -> impl Iterator<Item = (u64, SavedScroll)> {
+        self.state.note_scroll.iter().map(|entry| {
+            (
+                entry.id,
+                SavedScroll {
+                    offset: entry.offset,
+                    row: entry.row,
+                    row_offset: entry.row_offset,
+                },
+            )
+        })
     }
 
-    pub fn set_scrolls(&mut self, files: &[(PathBuf, f32)], notes: &[(u64, f32)]) {
+    pub fn set_scrolls(&mut self, files: &[(PathBuf, SavedScroll)], notes: &[(u64, SavedScroll)]) {
         let recent_files = self
             .state
             .recent
@@ -122,17 +155,31 @@ impl SessionStore {
             .state
             .scroll
             .iter()
-            .map(|entry| (entry.path.clone(), entry.offset))
+            .map(|entry| {
+                (
+                    entry.path.clone(),
+                    SavedScroll {
+                        offset: entry.offset,
+                        row: entry.row,
+                        row_offset: entry.row_offset,
+                    },
+                )
+            })
             .collect::<HashMap<_, _>>();
-        for (path, offset) in files {
+        for (path, scroll) in files {
             if recent_files.contains(path.as_path()) {
-                merged.insert(path.clone(), *offset);
+                merged.insert(path.clone(), *scroll);
             }
         }
-        merged.retain(|path, offset| recent_files.contains(path.as_path()) && *offset > 0.0);
+        merged.retain(|path, scroll| recent_files.contains(path.as_path()) && scroll.is_scrolled());
         self.state.scroll = merged
             .into_iter()
-            .map(|(path, offset)| ScrollEntry { path, offset })
+            .map(|(path, scroll)| ScrollEntry {
+                path,
+                offset: scroll.offset,
+                row: scroll.row,
+                row_offset: scroll.row_offset,
+            })
             .collect();
         self.state.scroll.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -140,15 +187,29 @@ impl SessionStore {
             .state
             .note_scroll
             .iter()
-            .map(|entry| (entry.id, entry.offset))
+            .map(|entry| {
+                (
+                    entry.id,
+                    SavedScroll {
+                        offset: entry.offset,
+                        row: entry.row,
+                        row_offset: entry.row_offset,
+                    },
+                )
+            })
             .collect::<HashMap<_, _>>();
-        for (id, offset) in notes {
-            merged_notes.insert(*id, *offset);
+        for (id, scroll) in notes {
+            merged_notes.insert(*id, *scroll);
         }
-        merged_notes.retain(|_, offset| *offset > 0.0);
+        merged_notes.retain(|_, scroll| scroll.is_scrolled());
         self.state.note_scroll = merged_notes
             .into_iter()
-            .map(|(id, offset)| NoteScrollEntry { id, offset })
+            .map(|(id, scroll)| NoteScrollEntry {
+                id,
+                offset: scroll.offset,
+                row: scroll.row,
+                row_offset: scroll.row_offset,
+            })
             .collect();
         self.state.note_scroll.sort_by_key(|entry| entry.id);
         self.save();

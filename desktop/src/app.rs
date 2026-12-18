@@ -16,9 +16,9 @@ use crate::{
     Command,
     directory::{DirectoryNode, OpenDirectory},
     instance::InstanceRequest,
-    markdown::{Preview, PreviewEvent},
+    markdown::{MarkdownScroll, MarkdownView, PreviewEvent},
     model::{InMemoryRepo, Note, NotesRepo, OpenedFile, now_secs},
-    session::{RecentKind, SessionStore},
+    session::{RecentKind, SavedScroll, SessionStore},
 };
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -50,6 +50,26 @@ struct ExternalFile {
 enum DocKey {
     File(PathBuf),
     Note(u64),
+}
+
+impl From<SavedScroll> for MarkdownScroll {
+    fn from(scroll: SavedScroll) -> Self {
+        Self {
+            offset: scroll.offset,
+            row: scroll.row,
+            row_offset: scroll.row_offset,
+        }
+    }
+}
+
+impl From<MarkdownScroll> for SavedScroll {
+    fn from(scroll: MarkdownScroll) -> Self {
+        Self {
+            offset: scroll.offset,
+            row: scroll.row,
+            row_offset: scroll.row_offset,
+        }
+    }
 }
 
 struct SaveRequest {
@@ -429,12 +449,12 @@ struct WindowState {
     directory_error: Option<String>,
     session: SessionStore,
     search: String,
-    preview: Preview,
+    preview: MarkdownView,
     preview_key: Option<DocKey>,
     builtin_notes: HashSet<u64>,
-    scroll_memory: HashMap<DocKey, f32>,
+    scroll_memory: HashMap<DocKey, MarkdownScroll>,
     scroll_owner: Option<(DocKey, Id)>,
-    scroll_restore: Option<f32>,
+    scroll_restore: Option<MarkdownScroll>,
     preview_mode: bool,
     preview_due: Option<Instant>,
     save_status: SaveStatus,
@@ -476,12 +496,12 @@ impl WindowState {
             .collect::<HashSet<_>>();
         let scroll_memory = session
             .file_scrolls()
-            .map(|(path, offset)| (DocKey::File(path.to_path_buf()), offset))
+            .map(|(path, scroll)| (DocKey::File(path.to_path_buf()), scroll.into()))
             .chain(
                 session
                     .note_scrolls()
                     .filter(|(id, _)| builtin_notes.contains(id))
-                    .map(|(id, offset)| (DocKey::Note(id), offset)),
+                    .map(|(id, scroll)| (DocKey::Note(id), scroll.into())),
             )
             .collect();
         let external_file = opened_file.as_ref().map(|file| ExternalFile {
@@ -508,7 +528,7 @@ impl WindowState {
             directory_error: restore_error,
             session,
             search: String::new(),
-            preview: Preview::default(),
+            preview: MarkdownView::with_style(Default::default()),
             preview_key: None,
             builtin_notes,
             scroll_memory,
@@ -566,11 +586,12 @@ impl WindowState {
     fn flush_scroll_memory(&mut self) {
         let mut files = Vec::new();
         let mut notes = Vec::new();
-        for (key, offset) in &self.scroll_memory {
+        for (key, scroll) in &self.scroll_memory {
+            let saved: SavedScroll = (*scroll).into();
             match key {
-                DocKey::File(path) => files.push((path.clone(), *offset)),
+                DocKey::File(path) => files.push((path.clone(), saved)),
                 DocKey::Note(id) if self.builtin_notes.contains(id) => {
-                    notes.push((*id, *offset));
+                    notes.push((*id, saved));
                 }
                 DocKey::Note(_) => {}
             }
@@ -590,7 +611,7 @@ impl WindowState {
         self.notes = self.repo.list();
         sort_notes(&mut self.notes);
         self.preview_mode = false;
-        self.preview = Preview::default();
+        self.preview = MarkdownView::default();
         self.preview_key = None;
         self.scroll_owner = None;
         self.scroll_restore = None;
@@ -697,7 +718,7 @@ impl WindowState {
         self.notes = self.repo.list();
         sort_notes(&mut self.notes);
         self.selected_id = self.notes.first().map(|note| note.id);
-        self.preview = Preview::default();
+        self.preview = MarkdownView::default();
         self.preview_due = Some(Instant::now());
         self.flush_scroll_memory();
         self.session.close_file();
@@ -726,7 +747,7 @@ impl WindowState {
         self.notes = self.repo.list();
         sort_notes(&mut self.notes);
         self.selected_id = self.notes.first().map(|note| note.id);
-        self.preview = Preview::default();
+        self.preview = MarkdownView::default();
         self.preview_due = Some(Instant::now());
         self.save_status = SaveStatus::Saved;
     }
@@ -1441,12 +1462,10 @@ impl WindowState {
         } else {
             (width - self.sidebar_width - 90.0).max(240.0)
         };
-        let mut clicked = None;
-        let (_, area) = ui.scroll().fill().p(20).children_with_response(|ui| {
-            clicked = self
-                .preview
-                .show(ui, window, note_path, dark, max_width, preview_tx);
-        });
+        let output = self
+            .preview
+            .show(ui, window, note_path, dark, max_width, preview_tx);
+        let area = output.area;
         let key = self.current_doc_key();
         let ready = self.preview.is_ready() && key.is_some() && self.preview_key == key;
         if ready && let Some(key) = key {
@@ -1456,15 +1475,36 @@ impl WindowState {
                 self.scroll_restore = self.scroll_memory.get(&key).copied();
             }
             if let Some(target) = self.scroll_restore {
-                ui.set_scroll_offset(&area, target);
+                if output.virtualized
+                    && let Some(row) = target.row
+                    && output.rows > 0
+                {
+                    ui.set_top_row(&area, row.min(output.rows - 1), target.row_offset);
+                } else {
+                    ui.set_scroll_offset(&area, target.offset);
+                }
                 if self.preview.is_settled() {
                     self.scroll_restore = None;
                 }
             } else if let Some(metrics) = ui.scroll_metrics(&area) {
-                self.scroll_memory.insert(key, metrics.offset);
+                let scroll = if output.virtualized {
+                    let (row, row_offset) = ui.top_row(&area);
+                    MarkdownScroll {
+                        offset: metrics.offset,
+                        row: Some(row),
+                        row_offset,
+                    }
+                } else {
+                    MarkdownScroll {
+                        offset: metrics.offset,
+                        row: None,
+                        row_offset: 0.0,
+                    }
+                };
+                self.scroll_memory.insert(key, scroll);
             }
         }
-        clicked
+        output.clicked_link
     }
 
     fn handle_editor_clipboard(&mut self, ui: &mut Ui<'_>, response: &Response) {

@@ -9,7 +9,7 @@
 - `src/main.rs`：进程入口、单实例启动、action 定义
 - `src/app.rs`：共享应用、独立文档窗口、侧栏、编辑器、自动保存和文件操作
 - `src/windows.rs`：窗口选项、快捷键和已有实例消息
-- `src/markdown.rs`：Markdown AST、原生预览、代码高亮和异步渲染缓存
+- `src/markdown.rs`：可复用的 `MarkdownView` Markdown 组件（AST 解析、排版样式、大文档虚拟列表、代码高亮缓存和异步资源渲染）
 - `src/clipboard.rs`：图片解码、图片剪贴板和本地图片保存
 - `src/latex.rs`：MathJax 调用、SVG 栅格化
 - `src/mermaid.rs`：Mermaid 后台渲染和 PNG 解码
@@ -49,7 +49,9 @@ CPUI 通过本地路径依赖引入：
 cpui = { path = "/home/andy/work/github/cpui/crates/cpui", features = ["jpeg", "webp"] }
 ```
 
-Markdown 使用 `pulldown-cmark`，代码高亮使用 `syntect`，SVG 使用 `resvg` 转为 CPUI 位图，常见图片格式统一由 `image` 解码。
+Markdown 渲染封装为独立组件 `markdown::MarkdownView`：通过 `MarkdownStyle` 配置页面留白、行高、标题字号、段落/列表/引用/代码/表格间距，以及大文档虚拟化阈值；外部编辑器只需调用 `parse()` 提交源码、`apply()` 接收异步事件、`show()` 绘制并返回 `MarkdownOutput`（链接点击、滚动区域与虚拟滚动锚点）。
+
+Markdown 使用 `pulldown-cmark`，代码高亮使用 `syntect`，SVG 使用 `resvg` 转为 CPUI 位图，常见图片格式统一由 `image` 解码。代码块高亮结果按源码/语言/主题缓存，未变更源码不会重复解析；超过阈值的文档通过 CPUI 虚拟列表只构建可见块。
 
 ## 功能
 
@@ -59,7 +61,7 @@ Markdown 使用 `pulldown-cmark`，代码高亮使用 `syntect`，SVG 使用 `re
 | 搜索 | 按标题、正文、最近路径和目录文件名实时过滤 |
 | 编辑 | 新建、选择、重命名、正文编辑、置顶、删除确认；编辑器支持撤销、重做、选择和 IME |
 | 阅读 / 编辑预览 | 默认阅读模式；编辑模式左侧写 Markdown、右侧实时预览，两个区域均可拖动调宽 |
-| Markdown | 标题、段落、粗体、斜体、删除线、行内代码、链接、引用、有序/无序/任务列表、表格、代码高亮和分隔线 |
+| Markdown | 独立 `MarkdownView` 组件：标题、段落、粗体、斜体、删除线、行内代码、链接、引用/GFM 提示块、有序/无序/任务列表、定义列表、表格、脚注、上下标、YAML front matter、代码高亮、公式、图片和分隔线；大文档按可见块虚拟渲染，代码高亮缓存 |
 | 文件与目录树 | 文件菜单或快捷键打开文件/目录；后台扫描、目录树展开、文件过滤、当前文件高亮、刷新和关闭 |
 | 最近打开 | 最多 10 个文件或目录；启动时恢复上次文件和目录；可关闭并从最近列表移除 |
 | 窗口行为 | 点击不同文件在当前窗口重新读取并渲染，切换前保存待写入修改；支持拖放 Markdown 文件；切换回来或应用重启后恢复该文档上次的滚动位置 |
