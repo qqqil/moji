@@ -83,7 +83,7 @@ Markdown 使用 `pulldown-cmark`，代码高亮使用 `syntect`，SVG 使用 `re
 | 图片 | 本地相对/绝对图片、data URL、PNG/JPEG/WebP/GIF/BMP/ICO/TIFF/PNM 和 SVG；剪贴板图片保存到文档旁 `assets` |
 | 图片复制 | 编辑器中选中完整的图片 Markdown 后复制，可将图片本身写入系统剪贴板 |
 | LaTeX | 行内 `$…$` 和独立 `$$…$$`；MathJax 生成 SVG 后以 2 倍位图显示，支持主题前景色 |
-| Mermaid | 代码块通过本机 Chrome/Chromium 后台渲染为 PNG 并缓存，支持浅色/深色主题 |
+| Mermaid | 代码块通过本机 Chrome/Chromium 后台渲染为 2 倍分辨率 PNG 并缓存，支持浅色/深色主题 |
 | 主题 | 浅色、深色和首次启动时跟随系统；所有窗口共享外观 |
 | 窗口布局 | 默认 1180×780，最小 900×600；侧栏与编辑/预览分栏均可拖动 |
 

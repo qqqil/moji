@@ -165,7 +165,7 @@ pub enum PreviewEvent {
     Mermaid {
         window: Window,
         key: MermaidKey,
-        result: Result<Bitmap, String>,
+        result: Result<mermaid::RenderedDiagram, String>,
     },
     Latex {
         window: Window,
@@ -217,7 +217,7 @@ pub struct MarkdownView {
     style: MarkdownStyle,
     code_cache: HashMap<CodeKey, Vec<HighlightedLine>>,
     images: HashMap<String, Resource<Bitmap>>,
-    diagrams: HashMap<MermaidKey, Resource<Bitmap>>,
+    diagrams: HashMap<MermaidKey, Resource<mermaid::RenderedDiagram>>,
     formulas: HashMap<FormulaKey, Resource<latex::RenderedFormula>>,
 }
 
@@ -869,7 +869,14 @@ impl MarkdownView {
             });
         }
         match self.diagrams.get(&key) {
-            Some(Resource::Ready(bitmap)) => show_bitmap(ui, bitmap, "Mermaid 图表", max_width),
+            Some(Resource::Ready(diagram)) => show_bitmap_at(
+                ui,
+                &diagram.image,
+                diagram.width,
+                diagram.height,
+                "Mermaid 图表",
+                max_width,
+            ),
             Some(Resource::Failed(error)) => {
                 ui.alert(format!("Mermaid 渲染失败：{error}")).danger();
                 let style = self.style.clone();
@@ -970,8 +977,26 @@ fn resource<T>(result: Result<T, String>) -> Resource<T> {
 
 fn show_bitmap(ui: &mut Ui<'_>, bitmap: &Bitmap, alt: &str, max_width: f32) {
     let (pixel_width, pixel_height) = bitmap.size();
-    let width = (pixel_width as f32).min(max_width.max(80.0));
-    let height = width * pixel_height as f32 / pixel_width.max(1) as f32;
+    show_bitmap_at(
+        ui,
+        bitmap,
+        pixel_width.max(1) as f32,
+        pixel_height.max(1) as f32,
+        alt,
+        max_width,
+    );
+}
+
+fn show_bitmap_at(
+    ui: &mut Ui<'_>,
+    bitmap: &Bitmap,
+    source_width: f32,
+    source_height: f32,
+    alt: &str,
+    max_width: f32,
+) {
+    let width = source_width.min(max_width.max(80.0));
+    let height = width * source_height / source_width.max(1.0);
     ui.column().w_fill().items_center().py(4).children(|ui| {
         ui.image(bitmap).size(width, height).alt(alt);
     });

@@ -9,8 +9,16 @@ use cpui::Bitmap;
 
 const MERMAID_JS: &[u8] = include_bytes!("../assets/mermaid.min.js");
 const MAX_IMAGE_DIMENSION: f64 = 4096.0;
+const SUPERSAMPLE: f64 = 2.0;
 
-pub fn render_diagram(source: &str, dark: bool) -> Result<Bitmap, String> {
+#[derive(Clone)]
+pub struct RenderedDiagram {
+    pub image: Bitmap,
+    pub width: f32,
+    pub height: f32,
+}
+
+pub fn render_diagram(source: &str, dark: bool) -> Result<RenderedDiagram, String> {
     let job_dir = std::env::temp_dir().join(format!("moji-mermaid-{}", std::process::id()));
     fs::create_dir_all(&job_dir).map_err(|error| error.to_string())?;
 
@@ -33,14 +41,12 @@ pub fn render_diagram(source: &str, dark: bool) -> Result<Bitmap, String> {
     let dump = run_chrome_dump(&html_path, &dump_path, &profile_path)?;
     let svg = extract_svg(&dump)?;
     let (width, height) = svg_dimensions(&svg)?;
-    let scale = (MAX_IMAGE_DIMENSION / width)
-        .min(MAX_IMAGE_DIMENSION / height)
-        .min(1.0);
-    let display_width = (width * scale).ceil().max(1.0);
-    let display_height = (height * scale).ceil().max(1.0);
+    let (display_width, display_height, pixel_width, pixel_height) =
+        layout_pixels(width, height);
+    let svg = clear_max_width(&svg);
     let svg = svg.replacen(
         "width=\"100%\"",
-        &format!("width=\"{display_width}\" height=\"{display_height}\""),
+        &format!("width=\"{pixel_width}\" height=\"{pixel_height}\""),
         1,
     );
     fs::write(&svg_path, svg).map_err(|error| error.to_string())?;
@@ -49,8 +55,8 @@ pub fn render_diagram(source: &str, dark: bool) -> Result<Bitmap, String> {
         &svg_path,
         &png_path,
         &profile_path,
-        display_width as u32,
-        display_height as u32,
+        pixel_width,
+        pixel_height,
     )?;
     let bytes = fs::read(&png_path).map_err(|error| error.to_string())?;
     let bitmap = Bitmap::from_png(&bytes).map_err(|error| error.to_string());
@@ -61,7 +67,11 @@ pub fn render_diagram(source: &str, dark: bool) -> Result<Bitmap, String> {
     let _ = fs::remove_file(svg_path);
     let _ = fs::remove_file(png_path);
     let _ = fs::remove_dir_all(profile_path);
-    bitmap
+    bitmap.map(|image| RenderedDiagram {
+        image,
+        width: display_width as f32,
+        height: display_height as f32,
+    })
 }
 
 fn render_html(source: &str, dark: bool, script_name: &str) -> String {
@@ -124,6 +134,40 @@ fn extract_svg(dump: &str) -> Result<String, String> {
     let start = dump.find("<svg").ok_or("渲染结果中没有 SVG")?;
     let end = dump.rfind("</svg>").ok_or("SVG 不完整")? + "</svg>".len();
     Ok(dump[start..end].to_string())
+}
+
+fn layout_pixels(width: f64, height: f64) -> (f64, f64, u32, u32) {
+    let scale = (MAX_IMAGE_DIMENSION / width)
+        .min(MAX_IMAGE_DIMENSION / height)
+        .min(1.0);
+    let display_width = (width * scale).ceil().max(1.0);
+    let display_height = (height * scale).ceil().max(1.0);
+    let pixel_scale = SUPERSAMPLE
+        .min(MAX_IMAGE_DIMENSION / display_width)
+        .min(MAX_IMAGE_DIMENSION / display_height);
+    let pixel_width = (display_width * pixel_scale).ceil().max(1.0) as u32;
+    let pixel_height = (display_height * pixel_scale).ceil().max(1.0) as u32;
+    (display_width, display_height, pixel_width, pixel_height)
+}
+
+fn clear_max_width(svg: &str) -> String {
+    let Some(tag_end) = svg.find('>') else {
+        return svg.to_string();
+    };
+    let tag = &svg[..tag_end];
+    let Some(start) = tag.find("max-width:") else {
+        return svg.to_string();
+    };
+    let value_start = start + "max-width:".len();
+    let rest = &tag[value_start..];
+    let end = match rest.find(';') {
+        Some(offset) => value_start + offset,
+        None => match rest.find('"') {
+            Some(offset) => value_start + offset,
+            None => return svg.to_string(),
+        },
+    };
+    format!("{}none{}", &svg[..value_start], &svg[end..])
 }
 
 fn svg_dimensions(svg: &str) -> Result<(f64, f64), String> {
@@ -318,4 +362,42 @@ fn encode_url(url: &str) -> String {
         }
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clears_max_width_so_supersampled_svg_is_not_clamped() {
+        let svg = r#"<svg id="m" width="100%" style="max-width: 630.015625px;" viewBox="4 4 630 190"><style>text{font-size:16px}</style></svg>"#;
+        let cleared = clear_max_width(svg);
+        assert_eq!(
+            cleared,
+            r#"<svg id="m" width="100%" style="max-width:none;" viewBox="4 4 630 190"><style>text{font-size:16px}</style></svg>"#
+        );
+    }
+
+    #[test]
+    fn clears_max_width_without_trailing_semicolon() {
+        let svg = r#"<svg style="max-width: 200px" viewBox="0 0 200 100"></svg>"#;
+        let cleared = clear_max_width(svg);
+        assert_eq!(
+            cleared,
+            r#"<svg style="max-width:none" viewBox="0 0 200 100"></svg>"#
+        );
+    }
+
+    #[test]
+    fn layout_supersamples_small_diagrams_and_caps_large_ones() {
+        assert_eq!(layout_pixels(630.015625, 190.0), (631.0, 190.0, 1262, 380));
+        assert_eq!(
+            layout_pixels(5000.0, 1000.0),
+            (4096.0, 820.0, 4096, 820)
+        );
+        assert_eq!(
+            layout_pixels(3000.0, 100.0),
+            (3000.0, 100.0, 4096, 137)
+        );
+    }
 }
