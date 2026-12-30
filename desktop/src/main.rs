@@ -9,6 +9,7 @@ mod markdown;
 mod mermaid;
 mod model;
 mod session;
+mod update;
 mod windows;
 
 use std::path::PathBuf;
@@ -24,6 +25,7 @@ cpui::actions! {
         OpenFile = "open-file",
         OpenDirectory = "open-directory",
         Refresh = "refresh",
+        CheckUpdate = "check-update",
     }
 }
 

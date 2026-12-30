@@ -1,0 +1,22 @@
+pkgbase = moji-bin
+	pkgdesc = 墨记 — 原生 CPU 渲染的 Markdown 笔记桌面应用
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/qqqil/moji
+	arch = x86_64
+	license = custom
+	depends = glibc
+	depends = gcc-libs
+	depends = curl
+	depends = xdg-utils
+	depends = hicolor-icon-theme
+	optdepends = google-chrome: Mermaid 与 LaTeX 渲染
+	optdepends = chromium: Mermaid 与 LaTeX 渲染
+	provides = moji
+	conflicts = moji
+	options = !strip
+	options = !debug
+	source_x86_64 = moji-0.1.0-x86_64.tar.gz::https://github.com/qqqil/moji/releases/download/v0.1.0/moji-0.1.0-x86_64.tar.gz
+	sha256sums_x86_64 = 5249554c871bcfc2f4083de49d58596c7d6d98379cf0ec11e4e5419f7451fed0
+
+pkgname = moji-bin

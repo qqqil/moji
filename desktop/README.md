@@ -15,6 +15,7 @@
 - `src/mermaid.rs`：Mermaid 后台渲染和 PNG 解码
 - `src/model.rs`：`Note`、`NotesRepo` 和 `InMemoryRepo`
 - `src/directory.rs` / `session.rs` / `instance.rs`：目录读取、目录内搜索、会话恢复和单实例协议
+- `src/update.rs`：读取 GitHub Releases 最新版本并与当前版本比较
 
 ## 构建与运行
 
@@ -26,6 +27,7 @@ cd desktop
 ./check.sh            # 编译检查，无需显示器
 ./run.sh              # 运行已有构建配置
 ./install.sh          # release 编译、用户级安装并关联 Markdown 文件
+./package.sh          # 构建 GitHub Releases 发布包（dist/moji-<版本>-x86_64.tar.gz）
 ./run.sh -- README.md # 打开并编辑指定文件；文件参数位于 -- 之后
 ```
 
@@ -85,6 +87,7 @@ Markdown 使用 `pulldown-cmark`，代码高亮使用 `syntect`，SVG 使用 `re
 | LaTeX | 行内 `$…$` 和独立 `$$…$$`；MathJax 生成 SVG 后以 2 倍位图显示，支持主题前景色 |
 | Mermaid | 代码块通过本机 Chrome/Chromium 后台渲染为 2 倍分辨率 PNG 并缓存，支持浅色/深色主题 |
 | 主题 | 浅色、深色和首次启动时跟随系统；所有窗口共享外观 |
+| 检查更新 | 启动后在后台请求 GitHub Releases 最新版本，侧栏底部显示当前版本与检查结果；有新版本时显示「新版本 vX.Y.Z」按钮打开发布页，也可从「帮助 → 检查更新」或侧栏按钮手动检查 |
 | 窗口布局 | 默认 1180×780，最小 900×600；侧栏与编辑/预览分栏均可拖动 |
 
 快捷键使用 CPUI `Keymap`，`mod` 在非 Apple 平台为 Ctrl、Apple 平台为 Cmd：
@@ -98,6 +101,28 @@ Markdown 使用 `pulldown-cmark`，代码高亮使用 `syntect`，SVG 使用 `re
 | `Ctrl/Cmd + F` | `FocusSearch` | 聚焦搜索框 |
 | `Ctrl/Cmd + S` | `SaveNow` | 立即保存 |
 | `Ctrl/Cmd + E` | `TogglePreview` | 切换阅读 / 编辑预览 |
+
+## 发布（GitHub Releases + AUR）
+
+应用内「检查更新」请求 `https://api.github.com/repos/qqqil/moji/releases/latest`，与当前 `desktop/Cargo.toml` 的 `version` 比较。发布仓库在 `src/update.rs` 的 `GITHUB_REPO` 中配置（默认 `qqqil/moji`，需与下方 GitHub 仓库和 AUR 源地址保持一致）。
+
+每次发布新版本的步骤：
+
+1. 修改 `desktop/Cargo.toml` 的 `version`（例如 `0.2.0`）。
+2. 在 `desktop` 目录运行 `./package.sh`，生成 `dist/moji-<版本>-x86_64.tar.gz` 并打印 SHA256。
+3. 在 GitHub 仓库 `qqqil/moji` 创建 Release，tag 为 `v<版本>`（如 `v0.2.0`），上传该 tar.gz；可用网页或 `gh release create v0.2.0 dist/moji-0.2.0-x86_64.tar.gz`。
+4. 更新 `packaging/aur/PKGBUILD` 的 `pkgver` 与 `sha256sums_x86_64`，在 `packaging/aur` 运行 `makepkg --printsrcinfo > .SRCINFO`。
+5. 把 `PKGBUILD` 与 `.SRCINFO` 推送到 AUR `moji-bin` 仓库。
+
+首次发布到 AUR：
+
+1. 在 <https://aur.archlinux.org> 注册账号，并在 Account 页面上传 SSH 公钥。
+2. `git clone ssh://aur@aur.archlinux.org/moji-bin.git`（新包首次推送后由 AUR 自动创建），把 `packaging/aur/PKGBUILD` 与 `.SRCINFO` 放进去，提交并推送。
+3. CachyOS 用户用 `paru -S moji-bin` 安装，之后随 `paru -Syu`（系统更新）升级；`moji-bin` 是预编译包，安装时从 GitHub Release 下载 tar.gz。
+
+> AUR 是 Arch/CachyOS 用户安装第三方应用、获取升级的常规渠道；CachyOS 官方仓库（`cachyos` / `cachyos-extra-v3` 等）只由 CachyOS 团队维护，如需进入官方仓库须向 <https://github.com/CachyOS/PKGBUILDs> 提交 PR 并经维护者接受。应用内检查更新只做提示，正式升级仍由 pacman/paru 完成。
+
+本地验证打包：把 `dist/moji-<版本>-x86_64.tar.gz` 复制到 `packaging/aur/` 后运行 `makepkg -f`，再用 `bsdtar -tf moji-bin-*.pkg.tar.zst` 检查包内容。
 
 ## 数据层
 

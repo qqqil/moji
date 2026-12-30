@@ -1,0 +1,30 @@
+# Maintainer: qqqil
+pkgname=moji-bin
+_name=moji
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="墨记 — 原生 CPU 渲染的 Markdown 笔记桌面应用"
+arch=('x86_64')
+url="https://github.com/qqqil/moji"
+license=('custom')
+depends=('glibc' 'gcc-libs' 'curl' 'xdg-utils' 'hicolor-icon-theme')
+optdepends=(
+  'google-chrome: Mermaid 与 LaTeX 渲染'
+  'chromium: Mermaid 与 LaTeX 渲染'
+)
+provides=("$_name")
+conflicts=("$_name")
+options=('!strip' '!debug')
+source_x86_64=(
+  "$_name-${pkgver}-x86_64.tar.gz::https://github.com/qqqil/moji/releases/download/v${pkgver}/${_name}-${pkgver}-x86_64.tar.gz"
+)
+sha256sums_x86_64=('5249554c871bcfc2f4083de49d58596c7d6d98379cf0ec11e4e5419f7451fed0')
+
+package() {
+  local dir="${srcdir}/${_name}-${pkgver}-x86_64"
+  install -Dm755 "$dir/notes-desktop" "$pkgdir/usr/bin/notes-desktop"
+  install -Dm644 "$dir/moji.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/moji.svg"
+  install -Dm644 "$dir/moji.desktop" "$pkgdir/usr/share/applications/moji.desktop"
+  install -Dm644 "$dir/licenses/mermaid.LICENSE" "$pkgdir/usr/share/licenses/$pkgname/mermaid.LICENSE"
+  install -Dm644 "$dir/licenses/mathjax.LICENSE" "$pkgdir/usr/share/licenses/$pkgname/mathjax.LICENSE"
+}

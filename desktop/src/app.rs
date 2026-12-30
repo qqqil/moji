@@ -23,6 +23,7 @@ use crate::{
     markdown::{MarkdownScroll, MarkdownView, PreviewEvent},
     model::{InMemoryRepo, Note, NotesRepo, OpenedFile, now_secs},
     session::{RecentKind, SavedScroll, SessionStore},
+    update::{self, UpdateState},
 };
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -125,11 +126,16 @@ enum AppEvent {
         path: PathBuf,
         result: Result<OpenedFile, String>,
     },
+    UpdateChecked {
+        result: Result<update::Release, String>,
+    },
 }
 
 enum UiCommand {
     OpenPath(PathBuf),
     ToggleTheme,
+    CheckUpdate,
+    OpenUrl(String),
 }
 
 pub struct MojiApp {
@@ -144,6 +150,8 @@ pub struct MojiApp {
     save_tx: Option<Sender<SaveRequest>>,
     instance_listener: Option<TcpListener>,
     instance_rx: Option<Receiver<InstanceRequest>>,
+    update: UpdateState,
+    update_started: bool,
 }
 
 impl MojiApp {
@@ -164,7 +172,19 @@ impl MojiApp {
             save_tx: None,
             instance_listener,
             instance_rx: None,
+            update: UpdateState::Idle,
+            update_started: false,
         }
+    }
+
+    fn start_update_check(&mut self, waker: Waker) {
+        self.update = UpdateState::Checking;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = update::fetch_latest();
+            let _ = tx.send(AppEvent::UpdateChecked { result });
+            waker.wake();
+        });
     }
 
     fn start_workers(&mut self, app: &mut AppControl<'_>) {
@@ -197,6 +217,10 @@ impl MojiApp {
             let (tx, rx) = channel();
             crate::windows::listen_for_instances(listener, tx, app.waker());
             self.instance_rx = Some(rx);
+        }
+        if !self.update_started {
+            self.update_started = true;
+            self.start_update_check(app.waker());
         }
     }
 
@@ -277,6 +301,21 @@ impl MojiApp {
                         }
                     }
                 }
+            }
+            AppEvent::UpdateChecked { result } => {
+                self.update = match result {
+                    Ok(release) => {
+                        if update::is_newer(&release.version, update::CURRENT_VERSION) {
+                            UpdateState::Available {
+                                version: release.version,
+                                url: release.url,
+                            }
+                        } else {
+                            UpdateState::UpToDate
+                        }
+                    }
+                    Err(error) => UpdateState::Failed(error),
+                };
             }
         }
     }
@@ -421,6 +460,7 @@ impl App for MojiApp {
                 &self.preview_tx,
                 &self.save_tx,
                 &self.tx,
+                &self.update,
             )
         };
         for command in commands.drain(..) {
@@ -433,6 +473,19 @@ impl App for MojiApp {
                     } else {
                         Appearance::Light
                     });
+                }
+                UiCommand::CheckUpdate => {
+                    if self.update != UpdateState::Checking {
+                        let waker = ui.waker();
+                        self.start_update_check(waker);
+                    }
+                }
+                UiCommand::OpenUrl(url) => {
+                    if let Err(error) = open_external(&url)
+                        && let Some(state) = self.states.get_mut(&window)
+                    {
+                        state.directory_error = Some(format!("打开链接失败：{error}"));
+                    }
                 }
             }
         }
@@ -1190,15 +1243,19 @@ impl WindowState {
         preview_tx: &Sender<PreviewEvent>,
         save_tx: &Option<Sender<SaveRequest>>,
         tx: &Sender<AppEvent>,
+        update: &UpdateState,
     ) -> Vec<UiCommand> {
         let mut commands = Vec::new();
         self.tick(window, ui, tx, preview_tx, save_tx, &mut commands);
-        self.handle_actions(window, ui, save_tx, tx);
+        self.handle_actions(window, ui, save_tx, tx, &mut commands);
         ui.menu_bar().children(|ui| {
             ui.menu("文件").children(|ui| {
                 ui.menu_item("打开文件…").action(Command::OpenFile);
                 ui.menu_item("打开目录…").action(Command::OpenDirectory);
                 ui.menu_item("刷新当前文档").action(Command::Refresh);
+            });
+            ui.menu("帮助").children(|ui| {
+                ui.menu_item("检查更新").action(Command::CheckUpdate);
             });
         });
         let title = self
@@ -1215,7 +1272,7 @@ impl WindowState {
         ui.resizable(&mut sidebar_width)
             .min(230)
             .first(|ui| {
-                self.show_sidebar(window, ui, tx, save_tx, &mut commands);
+                self.show_sidebar(window, ui, tx, save_tx, update, &mut commands);
             })
             .second(|ui| {
                 ui.column().fill().children(|ui| {
@@ -1254,6 +1311,7 @@ impl WindowState {
         ui: &mut Ui<'_>,
         save_tx: &Option<Sender<SaveRequest>>,
         tx: &Sender<AppEvent>,
+        commands: &mut Vec<UiCommand>,
     ) {
         if ui.action(Command::NewNote) {
             self.create_note();
@@ -1285,6 +1343,9 @@ impl WindowState {
         if ui.action(Command::Refresh) {
             self.refresh(window, ui, tx);
         }
+        if ui.action(Command::CheckUpdate) {
+            commands.push(UiCommand::CheckUpdate);
+        }
     }
 
     fn refresh(&mut self, window: Window, ui: &mut Ui<'_>, tx: &Sender<AppEvent>) {
@@ -1308,6 +1369,7 @@ impl WindowState {
         ui: &mut Ui<'_>,
         tx: &Sender<AppEvent>,
         save_tx: &Option<Sender<SaveRequest>>,
+        update: &UpdateState,
         commands: &mut Vec<UiCommand>,
     ) {
         ui.column().fill().bg_surface().children(|ui| {
@@ -1460,6 +1522,71 @@ impl WindowState {
                 ui.text(format!("共 {count} 篇 · 置顶 {pinned} 篇"))
                     .text_sm()
                     .muted();
+                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                    ui.text(format!("版本 v{}", update::CURRENT_VERSION))
+                        .text_sm()
+                        .muted();
+                    ui.spacer();
+                    match update {
+                        UpdateState::Checking => {
+                            ui.text("检查更新中…").text_sm().muted();
+                        }
+                        UpdateState::Available { .. } => {
+                            ui.badge("有新版本").tone(Tone::Success);
+                        }
+                        UpdateState::UpToDate => {
+                            if ui
+                                .button("已是最新")
+                                .icon(IconName::Refresh)
+                                .ghost()
+                                .small()
+                                .tooltip("当前已是最新版本，点击重新检查")
+                                .clicked()
+                            {
+                                commands.push(UiCommand::CheckUpdate);
+                            }
+                        }
+                        UpdateState::Failed(error) => {
+                            if ui
+                                .button("重试检查更新")
+                                .icon(IconName::Refresh)
+                                .ghost()
+                                .small()
+                                .tooltip(format!("检查更新失败：{error}"))
+                                .clicked()
+                            {
+                                commands.push(UiCommand::CheckUpdate);
+                            }
+                        }
+                        UpdateState::Idle => {
+                            if ui
+                                .button("检查更新")
+                                .icon(IconName::Refresh)
+                                .ghost()
+                                .small()
+                                .tooltip("从 GitHub Releases 检查新版本")
+                                .clicked()
+                            {
+                                commands.push(UiCommand::CheckUpdate);
+                            }
+                        }
+                    }
+                });
+                if let UpdateState::Available { version, url } = update {
+                    if ui
+                        .button(format!("新版本 v{version}"))
+                        .icon(IconName::Download)
+                        .ghost()
+                        .small()
+                        .w_fill()
+                        .tooltip(format!(
+                            "发现新版本 v{version}，点击打开发布页面；通过 pacman 安装时可用 paru -Syu 升级"
+                        ))
+                        .clicked()
+                    {
+                        commands.push(UiCommand::OpenUrl(url.clone()));
+                    }
+                }
             });
         });
     }

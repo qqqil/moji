@@ -4,6 +4,13 @@
 # Rust desktop scaffold build cache (CARGO_HOME / target)
 .cache/
 
+# Release tarballs and makepkg output
+dist/
+packaging/aur/src/
+packaging/aur/pkg/
+packaging/aur/*.pkg.tar.*
+packaging/aur/*.tar.gz
+
 # 与本项目无关的临时产物（不纳入版本控制）
 aenv-next.*
 reports/
