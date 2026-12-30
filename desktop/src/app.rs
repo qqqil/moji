@@ -1,9 +1,13 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs, io,
     net::TcpListener,
     path::{Path, PathBuf},
-    sync::mpsc::{Receiver, Sender, channel},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{Receiver, Sender, channel},
+    },
     time::{Duration, Instant},
 };
 
@@ -14,7 +18,7 @@ use cpui::{
 
 use crate::{
     Command,
-    directory::{DirectoryNode, OpenDirectory},
+    directory::{self, DirectoryNode, DirectoryTree, ListingChange, SearchNode, SearchResult},
     instance::InstanceRequest,
     markdown::{MarkdownScroll, MarkdownView, PreviewEvent},
     model::{InMemoryRepo, Note, NotesRepo, OpenedFile, now_secs},
@@ -23,6 +27,12 @@ use crate::{
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(700);
+/// How often the directories that are open are read again, to notice changes on disk.
+const DIRECTORY_POLL_INTERVAL: Duration = Duration::from_millis(1000);
+/// How long typing pauses before the open directory is searched.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
+/// How often the results of a search are looked for again.
+const SEARCH_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SaveStatus {
@@ -86,11 +96,28 @@ enum AppEvent {
         generation: u64,
         result: Result<(), String>,
     },
-    Directory {
+    /// The listing of a directory that was expanded for the first time.
+    DirectoryChildren {
         window: Window,
         generation: u64,
-        record: bool,
-        result: Result<OpenDirectory, String>,
+        path: PathBuf,
+        read: u64,
+        result: Result<Vec<DirectoryNode>, String>,
+    },
+    /// The listings that changed on disk since they were last read.
+    DirectoryChanged {
+        window: Window,
+        generation: u64,
+        changed: Vec<ListingChange>,
+    },
+    /// The entries of the open directory whose name contains the search query, and how long
+    /// looking for them took.
+    DirectorySearch {
+        window: Window,
+        generation: u64,
+        search: u64,
+        result: SearchResult,
+        elapsed: Duration,
     },
     File {
         window: Window,
@@ -193,26 +220,43 @@ impl MojiApp {
                     }
                 }
             }
-            AppEvent::Directory {
+            AppEvent::DirectoryChildren {
                 window,
                 generation,
-                record,
+                path,
+                read,
                 result,
             } => {
                 if let Some(state) = self.states.get_mut(&window)
                     && state.directory_generation == generation
+                    && let Some(tree) = state.directory.as_mut()
                 {
-                    state.directory_loading = false;
-                    match result {
-                        Ok(directory) => {
-                            if record {
-                                state.session.record_directory(directory.root.path.clone());
-                            }
-                            state.directory = Some(directory);
-                            state.directory_error = None;
-                        }
-                        Err(error) => state.directory_error = Some(error),
-                    }
+                    tree.apply_load(path, read, result);
+                }
+            }
+            AppEvent::DirectoryChanged {
+                window,
+                generation,
+                changed,
+            } => {
+                if let Some(state) = self.states.get_mut(&window)
+                    && state.directory_generation == generation
+                    && let Some(tree) = state.directory.as_mut()
+                {
+                    tree.apply_poll(changed);
+                }
+            }
+            AppEvent::DirectorySearch {
+                window,
+                generation,
+                search,
+                result,
+                elapsed,
+            } => {
+                if let Some(state) = self.states.get_mut(&window)
+                    && state.directory_generation == generation
+                {
+                    state.apply_directory_search(search, result, elapsed);
                 }
             }
             AppEvent::File {
@@ -440,10 +484,24 @@ struct WindowState {
     notes: Vec<Note>,
     selected_id: Option<u64>,
     external_file: Option<ExternalFile>,
-    directory: Option<OpenDirectory>,
+    directory: Option<DirectoryTree>,
     pending_directory: Option<PathBuf>,
     directory_loading: bool,
     directory_generation: u64,
+    /// When the open directories are read again, whether a thread is reading them now, and
+    /// how long its last look took.
+    directory_poll_due: Option<Instant>,
+    directory_polling: Arc<AtomicBool>,
+    directory_poll_cost: Arc<AtomicU64>,
+    /// What the search found, the query it belongs to, and the search on its way.
+    search_result: Option<SearchResult>,
+    search_query: String,
+    search_pending: Option<(String, u64)>,
+    search_due: Option<Instant>,
+    search_refresh_due: Option<Instant>,
+    search_count: u64,
+    /// The query the sidebar last looked at, to notice what is typed.
+    search_seen: String,
     file_loading: bool,
     file_generation: u64,
     directory_error: Option<String>,
@@ -523,6 +581,16 @@ impl WindowState {
             pending_directory,
             directory_loading: false,
             directory_generation: 0,
+            directory_poll_due: None,
+            directory_polling: Arc::new(AtomicBool::new(false)),
+            directory_poll_cost: Arc::new(AtomicU64::new(0)),
+            search_result: None,
+            search_query: String::new(),
+            search_pending: None,
+            search_due: None,
+            search_refresh_due: None,
+            search_count: 0,
+            search_seen: String::new(),
             file_loading: false,
             file_generation: 0,
             directory_error: restore_error,
@@ -676,23 +744,154 @@ impl WindowState {
         tx: &Sender<AppEvent>,
         waker: &Waker,
     ) {
-        self.directory_loading = true;
         self.directory_generation = self.directory_generation.wrapping_add(1);
-        let generation = self.directory_generation;
         self.directory_error = None;
+        self.clear_search();
+        let root = match DirectoryNode::root(path) {
+            Ok(root) => root,
+            Err(error) => {
+                self.directory = None;
+                self.directory_loading = false;
+                self.directory_error = Some(format!("打开目录失败：{error}"));
+                return;
+            }
+        };
+        if record {
+            self.session.record_directory(root.path.clone());
+        }
+        let path = root.path.clone();
+        self.directory = Some(DirectoryTree::new(root));
+        self.directory_loading = true;
+        self.directory_poll_due = Some(Instant::now() + DIRECTORY_POLL_INTERVAL);
+        self.load_directory_children(window, path, tx, waker);
+    }
+
+    /// Reads the listing of a directory that was expanded for the first time.
+    fn load_directory_children(
+        &mut self,
+        window: Window,
+        path: PathBuf,
+        tx: &Sender<AppEvent>,
+        waker: &Waker,
+    ) {
+        let Some(read) = self.directory.as_mut().and_then(|tree| tree.begin_load(&path)) else {
+            return;
+        };
+        let generation = self.directory_generation;
         let tx = tx.clone();
         let waker = waker.clone();
         std::thread::spawn(move || {
-            let result =
-                OpenDirectory::read(path).map_err(|error| format!("打开目录失败：{error}"));
-            let _ = tx.send(AppEvent::Directory {
+            let result = directory::read_children(&path).map_err(|error| error.to_string());
+            let _ = tx.send(AppEvent::DirectoryChildren {
                 window,
                 generation,
-                record,
+                path,
+                read,
                 result,
             });
             waker.wake();
         });
+    }
+
+    /// Reads the listings of the open directories again and reports the ones that changed.
+    fn poll_directory(&mut self, window: Window, tx: &Sender<AppEvent>, waker: &Waker) {
+        if self.directory_polling.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let reads = match self.directory.as_mut() {
+            Some(tree) => tree.begin_poll(),
+            None => Vec::new(),
+        };
+        if reads.is_empty() {
+            self.directory_polling.store(false, Ordering::SeqCst);
+            return;
+        }
+        let generation = self.directory_generation;
+        let polling = self.directory_polling.clone();
+        let cost = self.directory_poll_cost.clone();
+        let tx = tx.clone();
+        let waker = waker.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            // Lets the next look start once this one is over, whatever happens.
+            struct Polling(Arc<AtomicBool>);
+
+            impl Drop for Polling {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+
+            let _polling = Polling(polling);
+            let mut changed = Vec::new();
+            for read in reads {
+                let fresh = directory::read_children(&read.path);
+                if let Some(change) = read.change(fresh) {
+                    changed.push(change);
+                }
+            }
+            cost.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if !changed.is_empty() {
+                let _ = tx.send(AppEvent::DirectoryChanged {
+                    window,
+                    generation,
+                    changed,
+                });
+                waker.wake();
+            }
+        });
+    }
+
+    /// Looks for the entries of the open directory whose name contains `query`, in the
+    /// background.
+    fn start_search(&mut self, window: Window, query: &str, tx: &Sender<AppEvent>, waker: &Waker) {
+        let Some(root) = self.directory.as_ref().map(|tree| tree.root().clone()) else {
+            return;
+        };
+        self.search_count = self.search_count.wrapping_add(1);
+        let search = self.search_count;
+        self.search_pending = Some((query.to_string(), search));
+        let generation = self.directory_generation;
+        let query = query.to_string();
+        let tx = tx.clone();
+        let waker = waker.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = directory::search(&root, &query);
+            let _ = tx.send(AppEvent::DirectorySearch {
+                window,
+                generation,
+                search,
+                result,
+                elapsed: started.elapsed(),
+            });
+            waker.wake();
+        });
+    }
+
+    fn apply_directory_search(&mut self, search: u64, result: SearchResult, elapsed: Duration) {
+        if self
+            .search_pending
+            .as_ref()
+            .is_none_or(|(_, pending)| *pending != search)
+        {
+            return;
+        }
+        if let Some((query, _)) = self.search_pending.take() {
+            self.search_query = query;
+            self.search_result = Some(result);
+            // A search that takes long is not repeated every few seconds.
+            self.search_refresh_due =
+                Some(Instant::now() + SEARCH_REFRESH_INTERVAL.max(elapsed * 10));
+        }
+    }
+
+    fn clear_search(&mut self) {
+        self.search_result = None;
+        self.search_query.clear();
+        self.search_pending = None;
+        self.search_due = None;
+        self.search_refresh_due = None;
     }
 
     fn close_directory(&mut self) {
@@ -700,6 +899,8 @@ impl WindowState {
         self.directory = None;
         self.directory_loading = false;
         self.directory_error = None;
+        self.directory_poll_due = None;
+        self.clear_search();
         self.session.close_directory();
     }
 
@@ -850,6 +1051,75 @@ impl WindowState {
         }
     }
 
+    /// Reads the open directories again on a timer, so that changes on disk show up.
+    fn tick_directory(&mut self, window: Window, ui: &mut Ui<'_>, tx: &Sender<AppEvent>) {
+        let Some(tree) = self.directory.as_ref() else {
+            return;
+        };
+        self.directory_loading = tree.is_reading(&tree.root().path);
+        // Reading huge directories takes long: wait ten times as long as the last look took,
+        // so that the reading never takes more than a tenth of the time.
+        let interval = DIRECTORY_POLL_INTERVAL.max(Duration::from_micros(
+            self.directory_poll_cost.load(Ordering::Relaxed).saturating_mul(10),
+        ));
+        let due = *self
+            .directory_poll_due
+            .get_or_insert_with(|| Instant::now() + interval);
+        if due <= Instant::now() {
+            self.directory_poll_due = Some(Instant::now() + interval);
+            let waker = ui.waker();
+            self.poll_directory(window, tx, &waker);
+        }
+        if let Some(due) = self.directory_poll_due {
+            ui.request_repaint_after(due.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    /// Searches the whole open directory in the background once typing pauses, and again from
+    /// time to time, so that matches show up wherever they are.
+    fn tick_search(&mut self, window: Window, ui: &mut Ui<'_>, tx: &Sender<AppEvent>) {
+        let query = self.search.to_lowercase();
+        if query != self.search_seen {
+            self.search_seen = query.clone();
+            self.search_due = None;
+            self.search_refresh_due = None;
+            self.search_pending = None;
+            if query.is_empty() {
+                self.search_result = None;
+                self.search_query.clear();
+            }
+        }
+        if self.directory.is_none() || query.is_empty() {
+            return;
+        }
+        if self
+            .search_pending
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == query)
+        {
+            return;
+        }
+        let wanted = self.search_result.is_none() || self.search_query != query;
+        let due = if wanted {
+            Some(
+                *self
+                    .search_due
+                    .get_or_insert_with(|| Instant::now() + SEARCH_DEBOUNCE),
+            )
+        } else {
+            self.search_refresh_due
+        };
+        if due.is_some_and(|due| due <= Instant::now()) {
+            if wanted {
+                self.search_due = None;
+            }
+            let waker = ui.waker();
+            self.start_search(window, &query, tx, &waker);
+        } else if let Some(due) = due {
+            ui.request_repaint_after(due.saturating_duration_since(Instant::now()));
+        }
+    }
+
     fn tick(
         &mut self,
         window: Window,
@@ -863,6 +1133,8 @@ impl WindowState {
             let waker = ui.waker();
             self.load_directory(window, path, false, tx, &waker);
         }
+        self.tick_directory(window, ui, tx);
+        self.tick_search(window, ui, tx);
         if self.save_due.is_some_and(|due| due <= Instant::now()) {
             self.persist(save_tx, window);
         } else if let Some(due) = self.save_due {
@@ -1020,12 +1292,13 @@ impl WindowState {
         if let Some(path) = self.current_file_path() {
             self.reload_file(window, path, tx, &waker);
         }
-        if let Some(path) = self
-            .directory
-            .as_ref()
-            .map(|directory| directory.root.path.clone())
-        {
-            self.load_directory(window, path, false, tx, &waker);
+        if self.directory.is_some() {
+            self.directory_poll_due = Some(Instant::now() + DIRECTORY_POLL_INTERVAL);
+            self.poll_directory(window, tx, &waker);
+            let query = self.search.to_lowercase();
+            if !query.is_empty() {
+                self.start_search(window, &query, tx, &waker);
+            }
         }
     }
 
@@ -1084,6 +1357,8 @@ impl WindowState {
                     ui.alert(error).warning();
                 }
                 let mut close_directory = false;
+                let mut loads = Vec::new();
+                let mut expanded = None;
                 if let Some(directory) = &self.directory {
                     ui.row().w_fill().items_center().children(|ui| {
                         ui.sidebar_label("目录");
@@ -1100,26 +1375,78 @@ impl WindowState {
                             close_directory = true;
                         }
                     });
-                    let mut selected = self.current_file_path();
+                    // While a search is on, its results stand in for the directory; until they
+                    // are in, the tree is shown as it was.
+                    let search = self.search_result.as_ref().filter(|_| !query.is_empty());
+                    let mut selected = self
+                        .current_file_path()
+                        .map(if search.is_some() {
+                            TreeKey::Search
+                        } else {
+                            TreeKey::Browse
+                        });
                     let before = selected.clone();
-                    ui.tree(&mut selected).children(|tree| {
-                        directory_item(tree, &directory.root, 0, &query);
-                    });
+                    if let Some(search) = search {
+                        if search.root.children.is_empty()
+                            && !search.root.node.matches(&self.search_query)
+                        {
+                            ui.text("没有匹配的项").muted().text_sm();
+                        } else {
+                            ui.tree(&mut selected).children(|tree| {
+                                search_item(tree, &search.root, 0);
+                            });
+                            if search.truncated {
+                                ui.text(format!(
+                                    "匹配项较多，仅显示前 {} 项",
+                                    directory::MAX_SEARCH_MATCHES
+                                ))
+                                .muted()
+                                .text_sm();
+                            }
+                        }
+                        if self.search_pending.is_some() {
+                            ui.text("正在搜索…").muted().text_sm();
+                        }
+                    } else {
+                        let mut open = directory
+                            .expanded()
+                            .iter()
+                            .cloned()
+                            .map(TreeKey::Browse)
+                            .collect::<BTreeSet<_>>();
+                        ui.tree(&mut selected).expanded(&mut open).children(|tree| {
+                            directory_item(tree, directory.root(), 0, directory, &mut loads);
+                        });
+                        expanded = Some(
+                            open.into_iter()
+                                .filter_map(|key| match key {
+                                    TreeKey::Browse(path) => Some(path),
+                                    _ => None,
+                                })
+                                .collect::<BTreeSet<_>>(),
+                        );
+                    }
                     if selected != before
-                        && let Some(path) = selected
+                        && let Some(TreeKey::Browse(path) | TreeKey::Search(path)) = selected
                     {
                         if is_markdown_path(&path) {
                             commands.push(UiCommand::OpenPath(path));
                         }
-                    }
-                    if directory.truncated {
-                        ui.text("目录内容较多，仅显示前 5000 项").muted().text_sm();
                     }
                 } else {
                     self.show_notes(ui, &query);
                 }
                 if close_directory {
                     self.close_directory();
+                } else if let Some(directory) = self.directory.as_mut() {
+                    if let Some(expanded) = expanded {
+                        directory.set_expanded(expanded);
+                    }
+                    directory.prune();
+                    let waker = ui.waker();
+                    for path in loads {
+                        self.load_directory_children(window, path, tx, &waker);
+                    }
                 }
             });
             let count = self.notes.len();
@@ -1165,7 +1492,7 @@ impl WindowState {
                     RecentKind::Directory => self
                         .directory
                         .as_ref()
-                        .is_some_and(|directory| directory.root.path == path),
+                        .is_some_and(|directory| directory.root().path == path),
                 };
                 ui.row().w_fill().items_center().children(|ui| {
                     let mut selected = active.then_some(path.clone());
@@ -1605,16 +1932,85 @@ impl WindowState {
     }
 }
 
+/// What a row of the directory tree stands for: an entry of the open directory, a search
+/// result, or a line that only tells what is going on. The tree keeps expansion by value, so
+/// the kinds must not share values.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum TreeKey {
+    Browse(PathBuf),
+    Search(PathBuf),
+    Notice(PathBuf),
+}
+
+/// Declares `node` and, once it is expanded, the entries of the directory it stands for: they
+/// are read in the background the first time, and `loads` is told where that is needed.
 fn directory_item(
-    tree: &mut TreeUi<'_, '_, PathBuf>,
+    tree: &mut TreeUi<'_, '_, TreeKey>,
     node: &DirectoryNode,
     depth: usize,
-    query: &str,
+    directory: &DirectoryTree,
+    loads: &mut Vec<PathBuf>,
 ) {
-    if !node.matches(query) {
+    let icon = directory_icon(node, depth);
+    if !node.is_dir {
+        tree.item(TreeKey::Browse(node.path.clone()), &node.name)
+            .icon(icon)
+            .show();
         return;
     }
-    let icon = if node.is_dir {
+    tree.item(TreeKey::Browse(node.path.clone()), &node.name)
+        .icon(icon)
+        .children(|tree| match directory.listing(&node.path) {
+            Some(Ok(children)) => {
+                for child in children.iter().take(directory::MAX_LISTED_ENTRIES) {
+                    directory_item(tree, child, depth + 1, directory, loads);
+                }
+                if children.len() > directory::MAX_LISTED_ENTRIES {
+                    tree.item(
+                        TreeKey::Notice(node.path.clone()),
+                        format!("该目录项较多，仅显示前 {} 项", directory::MAX_LISTED_ENTRIES),
+                    )
+                    .show();
+                }
+            }
+            Some(Err(error)) => {
+                tree.item(
+                    TreeKey::Notice(node.path.clone()),
+                    format!("无法读取：{error}"),
+                )
+                .show();
+            }
+            None => {
+                if !directory.is_reading(&node.path) {
+                    loads.push(node.path.clone());
+                }
+                tree.item(TreeKey::Notice(node.path.clone()), "正在读取…")
+                    .show();
+            }
+        });
+}
+
+/// Declares a search result and the matches below it.
+fn search_item(tree: &mut TreeUi<'_, '_, TreeKey>, node: &SearchNode, depth: usize) {
+    let icon = directory_icon(&node.node, depth);
+    if node.children.is_empty() {
+        tree.item(TreeKey::Search(node.node.path.clone()), &node.node.name)
+            .icon(icon)
+            .show();
+    } else {
+        tree.item(TreeKey::Search(node.node.path.clone()), &node.node.name)
+            .icon(icon)
+            .default_open(true)
+            .children(|tree| {
+                for child in &node.children {
+                    search_item(tree, child, depth + 1);
+                }
+            });
+    }
+}
+
+fn directory_icon(node: &DirectoryNode, depth: usize) -> IconName {
+    if node.is_dir {
         if depth == 0 {
             IconName::FolderOpen
         } else {
@@ -1624,18 +2020,6 @@ fn directory_item(
         file_icon(node)
     } else {
         IconName::File
-    };
-    if node.is_dir {
-        tree.item(node.path.clone(), &node.name)
-            .icon(icon)
-            .default_open(depth == 0)
-            .children(|tree| {
-                for child in &node.children {
-                    directory_item(tree, child, depth + 1, query);
-                }
-            });
-    } else {
-        tree.item(node.path.clone(), &node.name).icon(icon).show();
     }
 }
 
